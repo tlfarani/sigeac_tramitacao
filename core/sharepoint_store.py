@@ -88,6 +88,13 @@ SP_TO_INTERNAL: Dict[str, str] = {
 
 INTERNAL_TO_SP: Dict[str, str] = {v: k for k, v in SP_TO_INTERNAL.items()}
 SP_COLUMNS_INCIDENTES: List[str] = list(SP_TO_INTERNAL.keys())
+
+# Mapeamento automático de nomes internos gerados pelo SharePoint ("A partir do Excel")
+MAPA_FIELD_TO_SP: Dict[str, str] = {
+    f"field_{i}": sp_name
+    for i, sp_name in enumerate(SP_COLUMNS_INCIDENTES[1:], start=1)
+}
+
 _NUM_INTERNAL_COLS = {"score_risco", "quantidade", "lat_dec", "lon_dec", "dist_costa_km", "prazo_relatorio_dias", "valor_multa"}
 
 
@@ -107,6 +114,11 @@ def _extrair_skiptoken(next_link: str) -> str:
 
 
 def _extrair_lista_e_nextlink(dados_json: Any) -> Tuple[List[Dict[str, Any]], str]:
+    if isinstance(dados_json, str):
+        try:
+            dados_json = json.loads(dados_json)
+        except Exception:
+            return [], ""
     if isinstance(dados_json, dict):
         if isinstance(dados_json.get("value"), list):
             items = dados_json["value"]
@@ -198,7 +210,11 @@ def carregar_bases_sispnapa(
 def sp_records_to_df(registros: List[Dict[str, Any]]) -> pd.DataFrame:
     """Converte registros crus da lista SharePoint 'SIGEAC_Incidentes' para DataFrame interno."""
     rows = []
-    for raw in (registros or []):
+    for raw_orig in (registros or []):
+        raw = dict(raw_orig or {})
+        for f_key, sp_name in MAPA_FIELD_TO_SP.items():
+            if f_key in raw and sp_name not in raw:
+                raw[sp_name] = raw[f_key]
         title = str(raw.get("Title", "") or "").strip()
         if not title or title.upper() == "CONFIG_PARAMETROS":
             continue
