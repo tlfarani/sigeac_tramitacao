@@ -1,0 +1,38 @@
+nro_onu,nome_produto,classe_onu,frases_ghs,score_terrestre,gatilho_direto,observacao
+1005,Amônia anidra,2.3,"H331,H400",4,1,Gás tóxico; gatilho automático fora de contenção
+1017,Cloro,2.3,"H330,H400",4,1,Gás altamente tóxico; gatilho automático
+1075,Gás liquefeito de petróleo (GLP),2.1,H220,3,0,Gás inflamável
+1090,Acetona,3,H225,3,0,Líquido inflamável
+1170,Etanol (Álcool etílico),3,H225,3,0,Líquido inflamável hidrossolúvel
+1202,Óleo diesel / Gasóleo / Óleo de aquecimento,3,"H226,H411",4,0,Combustível oleoso; alta persistência ambiental
+1203,Gasolina automotiva,3,"H224,H411",4,0,Líquido altamente inflamável e tóxico aquático
+1219,Isopropanol,3,H225,3,0,Líquido inflamável
+1223,Querosene / QAV,3,"H226,H411",4,0,Combustível derivado de petróleo
+1230,Metanol,3,"H225,H301,H331",4,0,Inflamável e tóxico agudo
+1263,Tintas / Produtos para pintura inflamáveis,3,"H225,H411",3,0,Resinas e solventes inflamáveis
+1267,Petróleo cru,3,"H224,H410",4,0,Petróleo bruto
+1268,Destilados de petróleo N.E.,3,"H225,H411",4,0,Hidrocarbonetos
+1350,Enxofre sólido,4.1,H228,3,0,Sólido inflamável; comum em ferrovias
+1760,Líquido corrosivo N.E.,8,H314,3,0,Corrosivo genérico
+1789,Ácido clorídrico,8,H314,4,0,Ácido forte corrosivo
+1791,Hipoclorito em solução (Sódio),8,"H314,H400",4,0,Corrosivo e tóxico aquático agudo H400
+1805,Ácido fosfórico em solução,8,H314,3,0,Corrosivo moderado
+1824,Hidróxido de sódio em solução (Soda cáustica),8,"H314,H402",4,0,Alcalino forte; grave impacto em pH hídrico
+1830,Ácido sulfúrico,8,H314,4,0,Ácido mineral forte
+1863,Combustível de aviação para turbinas,3,"H226,H411",4,0,Derivado de petróleo
+1942,Nitrato de amônio,5.1,H272,3,0,Oxidante; risco de explosão sob confinamento/fogo
+1971,Gás natural comprimido (GNC),2.1,H220,3,0,Gás inflamável
+1993,Líquido inflamável N.E.,3,H226,3,0,Inflamável genérico
+2031,Ácido nítrico,8,"H272,H314",4,0,Ácido oxidante forte
+2067,Fertilizantes à base de nitrato de amônio,5.1,H272,3,0,Oxidante
+2211,Polímeros expansíveis em grânulos,9,,2,0,Classe 9 baixo risco ambiental
+2672,Amoníaco em solução,8,"H314,H400",4,0,Corrosivo e tóxico aquático agudo
+2789,Ácido acético glacial,8,"H226,H314",3,0,Corrosivo inflamável
+2810,Líquido tóxico orgânico N.E.,6.1,"H301,H311,H331",4,1,Classe 6.1 tóxico; gatilho automático
+2902,Pesticida líquido tóxico N.E.,6.1,"H301,H400,H410",4,1,Agrotóxico Classe 6.1; gatilho automático
+3077,"Substância que apresenta risco para o meio ambiente, sólida N.E.",9,"H400,H410",4,0,Sólido perigoso ao meio ambiente
+3082,"Substância que apresenta risco para o meio ambiente, líquida N.E.",9,"H400,H410",4,0,Líquido perigoso ao meio ambiente
+3257,Líquido a temperatura elevada N.E. (Asfalto/CAP),9,,2,0,Asfalto quente; baixo risco de dispersão após resfriamento
+3264,Líquido corrosivo ácido inorgânico N.E.,8,H314,4,0,Ácido corrosivo
+3295,Hidrocarbonetos líquidos N.E.,3,"H225,H411",4,0,Hidrocarbonetos inflamáveis
+3475,Mistura de etanol e gasolina,3,"H225,H411",4,0,Combustível inflamável
