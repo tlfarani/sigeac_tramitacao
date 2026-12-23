@@ -1,0 +1,39 @@
+# ========================================================
+# SIGEAC Tramitação v1.2 — Segurança & LGPD (GitHub limpo)
+# ========================================================
+# Bancos locais, planilhas e documentos reais (ficam no SharePoint / máquina local)
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/licencas_federais.json
+data/blocos_laudo.json
+*.xlsx
+*.xls
+*.csv
+!data/onu_ghs.csv
+
+*.pdf
+*.zip
+*.docx
+*.rtf
+
+# Segredos e credenciais (NUNCA versionar!)
+.env
+.env.*
+.streamlit/secrets.toml
+secrets.toml
+
+# Pacotes operacionais reais das unidades (ficam no SharePoint /SIGEAC/)
+local_sigeac/
+subir_no_sharepoint/
+config/unidades/*.yaml
+config/unidades/*.json
+!config/exemplos/*.example.*
+
+# Ambiente virtual e cache Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db

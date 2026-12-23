@@ -98,6 +98,33 @@ MAPA_FIELD_TO_SP: Dict[str, str] = {
 _NUM_INTERNAL_COLS = {"score_risco", "quantidade", "lat_dec", "lon_dec", "dist_costa_km", "prazo_relatorio_dias", "valor_multa"}
 
 
+
+def _corrigir_mojibake_utf8(texto: str) -> str:
+    """Corrige texto UTF-8 lido acidentalmente como Windows-1252/ISO-8859-1 (ex.: 'Ã³' -> 'ó', 'Âº' -> 'º')."""
+    if not isinstance(texto, str) or not texto:
+        return texto
+    limpo = texto.lstrip("\ufeff")
+    if any(m in limpo for m in ("Ã", "Â", "â€", "ï»¿")):
+        for enc in ("cp1252", "latin-1"):
+            try:
+                return limpo.encode(enc).decode("utf-8").lstrip("\ufeff")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+    return limpo
+
+
+def _decodificar_utf8_seguro(resp: Any) -> str:
+    """Decodifica os bytes HTTP sempre priorizando UTF-8, ignorando cabeçalhos sem charset."""
+    raw_bytes = getattr(resp, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        try:
+            txt = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            txt = raw_bytes.decode("latin-1", errors="replace")
+        return _corrigir_mojibake_utf8(txt)
+    return _corrigir_mojibake_utf8(str(getattr(resp, "text", "") or ""))
+
+
 def _extrair_skiptoken(next_link: str) -> str:
     if not next_link or not isinstance(next_link, str):
         return ""
@@ -160,7 +187,7 @@ def ler_lista_paginada(
             )
             if resp.status_code != 200:
                 return todos, False, f"HTTP {resp.status_code}: {resp.text[:200]}"
-            itens, nxt = _extrair_lista_e_nextlink(resp.json())
+            itens, nxt = _extrair_lista_e_nextlink(_decodificar_utf8_seguro(resp))
             todos.extend(itens)
             tok = _extrair_skiptoken(nxt)
             if not tok or tok in vistos:
@@ -228,7 +255,7 @@ def sp_records_to_df(registros: List[Dict[str, Any]]) -> pd.DataFrame:
                 item[int_col] = None if pd.isna(num) else float(num)
             else:
                 s = "" if (val is None or (isinstance(val, float) and pd.isna(val))) else str(val).strip()
-                item[int_col] = "" if s.lower() in {"nan", "none", "null"} else s
+                item[int_col] = "" if s.lower() in {"nan", "none", "null"} else _corrigir_mojibake_utf8(s)
         item["residuo_potencial"] = item.get("produto_harmonizado", "")
         if "ID" in raw:
             item["_sp_item_id"] = raw["ID"]
@@ -465,10 +492,10 @@ def ler_arquivo_sharepoint(
             try:
                 j = resp.json()
                 if isinstance(j, dict) and "conteudo" in j:
-                    return str(j["conteudo"]), True, "OK"
+                    return _corrigir_mojibake_utf8(str(j["conteudo"])), True, "OK"
             except Exception:
                 pass
-        return resp.text, True, "OK"
+        return _decodificar_utf8_seguro(resp), True, "OK"
     except Exception as exc:
         return None, False, str(exc)
 

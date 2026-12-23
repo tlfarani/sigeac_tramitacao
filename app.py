@@ -354,8 +354,9 @@ df_autuacoes_vivo = _carregar_df_autuacoes()
 # ------------------------------------------------------------------
 # 3. ABAS PRINCIPAIS
 # ------------------------------------------------------------------
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab_meus, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "1. Triagem & ZIP SEI",
+    "👤 Meus Processos",
     "2. Andamento & Edição",
     "3. Minutas SEI & Copilot",
     "4. Laudo Modular (Offshore)",
@@ -603,27 +604,165 @@ with tab1:
         with st.expander("Ver JSON Power Automate (53 colunas)"):
             st.json(pa_payload)
 
+# === TAB MEUS PROCESSOS (FILA INDIVIDUAL & ALERTAS SLA POR SERVIDOR) ===
+with tab_meus:
+    st.subheader("👤 Meus Processos Atribuídos & Alertas de SLA")
+    if df_incidentes_vivo.empty:
+        st.info("Base vazia. Nenhum processo carregado ainda.")
+    else:
+        df_mp_base = df_incidentes_vivo.copy()
+        df_mp_base["dt_inc"] = pd.to_datetime(df_mp_base["data_incidente"], errors="coerce")
+        df_mp_base["dt_dil"] = pd.to_datetime(df_mp_base["data_1a_diligencia"], errors="coerce")
+        p_sla1_m = int(gov_cfg.get("prazo_1a_diligencia_dias", 30))
+        p_sla2_m = int(gov_cfg.get("prazo_valvula_escape_dias", 45))
+
+        srvs_disp = sorted([
+            s for s in df_mp_base["servidor_responsavel"].fillna("").astype(str).str.strip().unique().tolist()
+            if s and s.lower() not in {"nan", "none"}
+        ])
+        if eh_admin_real or perms["concluir_arquivar"]:
+            opcs_srv = ["(Meu usuário: " + nome_usuario + ")"] + srvs_disp
+            sel_srv = st.selectbox("Visualizar fila do servidor:", opcs_srv, key="mp_sel_srv")
+            alvo_srv = nome_usuario if sel_srv.startswith("(Meu usuário:") else sel_srv
+        else:
+            alvo_srv = nome_usuario
+            st.caption(f"Exibindo processos atribuídos a **{alvo_srv}**.")
+
+        alvo_low = str(alvo_srv or "").strip().lower()
+        primeiro_nome = alvo_low.split()[0] if alvo_low else ""
+        srv_col = df_mp_base["servidor_responsavel"].fillna("").astype(str).str.lower()
+        if alvo_low:
+            df_mp = df_mp_base[srv_col.str.contains(alvo_low, regex=False) | (bool(primeiro_nome) & srv_col.str.contains(primeiro_nome, regex=False))].copy()
+        else:
+            df_mp = df_mp_base.iloc[0:0].copy()
+
+        df_mp_abertos = df_mp[~df_mp["estado_investigacao"].isin(["5.Arquivado", "6.OEMA/Arquivamento Direto"])].copy()
+        df_mp_est2 = df_mp[df_mp["estado_investigacao"] == "2.Investigação Iniciada"].copy()
+        df_mp_est2["dias_sem_resposta"] = (pd.Timestamp.today() - df_mp_est2["dt_dil"]).dt.days
+        mp_v30 = df_mp_est2[df_mp_est2["dias_sem_resposta"] > p_sla1_m]
+        mp_v45 = df_mp_est2[df_mp_est2["dias_sem_resposta"] > p_sla2_m]
+        mp_est3 = df_mp[df_mp["estado_investigacao"] == "3.Relatório Recebido"]
+
+        mk1, mk2, mk3, mk4, mk5 = st.columns(5)
+        mk1.metric("Total Atribuídos", len(df_mp))
+        mk2.metric("Em Aberto", len(df_mp_abertos))
+        mk3.metric(f"Reiteração (> {p_sla1_m}d)", len(mp_v30), delta_color="inverse")
+        mk4.metric(f"Válvula Escape (> {p_sla2_m}d)", len(mp_v45), delta_color="inverse")
+        mk5.metric("Aguardando Análise (Est. 3)", len(mp_est3))
+
+        if len(mp_v45) > 0:
+            st.error(f"🚨 **{len(mp_v45)} processo(s)** acima de **{p_sla2_m} dias** sem resposta (Válvula de Escape — avaliar encaminhamento à DILIC/Fiscalização).")
+        elif len(mp_v30) > 0:
+            st.warning(f"⚠️ **{len(mp_v30)} processo(s)** acima de **{p_sla1_m} dias** sem resposta (emitir Ofício de Reiteração M12).")
+        if len(mp_est3) > 0:
+            st.info(f"📥 **{len(mp_est3)} processo(s)** com relatório recebido aguardando sua análise conclusiva.")
+
+        filtro_mp = st.radio("Mostrar:", ["Em Aberto", "Apenas Alertas (>30d / Est. 3)", "Todos os Atribuídos"], horizontal=True, key="mp_radio")
+        if filtro_mp == "Em Aberto":
+            df_mp_show = df_mp_abertos
+        elif filtro_mp == "Apenas Alertas (>30d / Est. 3)":
+            ids_alerta = set(mp_v30["id_incidente"].tolist()) | set(mp_est3["id_incidente"].tolist())
+            df_mp_show = df_mp[df_mp["id_incidente"].isin(ids_alerta)]
+        else:
+            df_mp_show = df_mp
+
+        if df_mp_show.empty:
+            st.success("Nenhum processo pendente nesse filtro!")
+        else:
+            cols_mp = [c for c in ["id_incidente", "processo_tramitacao_sei", "nro_siema", "estado_investigacao", "prioridade", "origem", "empresa", "data_incidente", "data_1a_diligencia", "servidor_responsavel"] if c in df_mp_show.columns]
+            st.caption("💡 Clique em uma linha para enviá-la automaticamente para edição na aba **2. Andamento & Edição**.")
+            ev_mp = st.dataframe(
+                df_mp_show[cols_mp].reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+                height=340,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="tbl_meus_processos",
+            )
+            if ev_mp and getattr(ev_mp, "selection", None) and ev_mp.selection.rows:
+                idx_mp = ev_mp.selection.rows[0]
+                sel_mp_id = str(df_mp_show.iloc[idx_mp]["id_incidente"])
+                st.session_state["selected_inc_id_edit"] = sel_mp_id
+                st.success(f"Processo **`{sel_mp_id}`** selecionado! Abra a aba **2. Andamento & Edição** para editar diretamente.")
+
+
 # === TAB 2: ANDAMENTO & EDIÇÃO (LIVE SHAREPOINT + PATCH DELTA + DATA RELATÓRIO + AUTO) ===
 with tab2:
     st.subheader("Atualização de Andamento e Tramitação (1ª Diligência → Arquivamento)")
     if df_incidentes_vivo.empty:
         st.info("Nenhum incidente encontrado. Use a aba **1. Triagem** ou carregue a base demo na aba **6. Biblioteca & Catálogos**.")
     else:
-        filtro_txt = st.text_input("Buscar por ID, Processo SEI, SIEMA, Empresa ou Município:", placeholder="Ex.: SGC-SP-2026 ou 02001.")
         df_flt = df_incidentes_vivo.copy()
+        filtro_txt = st.text_input("🔎 Busca rápida (ID, Processo SEI, SIEMA, Empresa, Município ou Produto):", placeholder="Ex.: SGC-SP-2026, 02001., Óleo Diesel, Petrobras...")
+
+        with st.expander("🧰 Filtros Avançados (Datas, Servidor, Empresa, Produto, Tipologia, Status)", expanded=False):
+            fc1, fc2, fc3, fc4 = st.columns(4)
+            with fc1:
+                f_dt_ini = st.text_input("Data Incidente (De — AAAA-MM-DD):", value="", key="flt_dt_ini")
+                f_dt_fim = st.text_input("Data Incidente (Até — AAAA-MM-DD):", value="", key="flt_dt_fim")
+            with fc2:
+                opts_srv_f = sorted([x for x in df_flt["servidor_responsavel"].fillna("").astype(str).str.strip().unique() if x])
+                f_srv = st.multiselect("Servidor Responsável:", opts_srv_f, key="flt_srv")
+                opts_est_f = sorted([x for x in df_flt["estado_investigacao"].fillna("").astype(str).str.strip().unique() if x])
+                f_est = st.multiselect("Estado de Investigação:", opts_est_f, key="flt_est")
+            with fc3:
+                opts_ori_f = sorted([x for x in df_flt["origem"].fillna("").astype(str).str.strip().unique() if x])
+                f_ori = st.multiselect("Tipologia / Origem:", opts_ori_f, key="flt_ori")
+                opts_pri_f = sorted([x for x in df_flt["prioridade"].fillna("").astype(str).str.strip().unique() if x])
+                f_pri = st.multiselect("Prioridade:", opts_pri_f, key="flt_pri")
+            with fc4:
+                opts_emp_f = sorted([x for x in df_flt["empresa"].fillna("").astype(str).str.strip().unique() if x])
+                f_emp = st.multiselect("Empresa:", opts_emp_f, key="flt_emp")
+                opts_prd_f = sorted([x for x in df_flt["produto_harmonizado"].fillna("").astype(str).str.strip().unique() if x])
+                f_prd = st.multiselect("Produto:", opts_prd_f, key="flt_prd")
+
         if filtro_txt.strip():
             q = filtro_txt.strip().lower()
-            cols_busca = [c for c in ["id_incidente", "processo_origem_sei", "processo_tramitacao_sei", "nro_siema", "empresa", "municipio"] if c in df_flt.columns]
+            cols_busca = [c for c in ["id_incidente", "processo_origem_sei", "processo_tramitacao_sei", "nro_siema", "empresa", "municipio", "produto_harmonizado", "servidor_responsavel"] if c in df_flt.columns]
             mask = df_flt[cols_busca].fillna("").astype(str).apply(lambda col: col.str.lower().str.contains(q, regex=False)).any(axis=1)
             df_flt = df_flt[mask]
+        if f_dt_ini.strip():
+            df_flt = df_flt[pd.to_datetime(df_flt["data_incidente"], errors="coerce") >= pd.to_datetime(f_dt_ini.strip(), errors="coerce")]
+        if f_dt_fim.strip():
+            df_flt = df_flt[pd.to_datetime(df_flt["data_incidente"], errors="coerce") <= pd.to_datetime(f_dt_fim.strip(), errors="coerce")]
+        if f_srv:
+            df_flt = df_flt[df_flt["servidor_responsavel"].fillna("").astype(str).str.strip().isin(f_srv)]
+        if f_est:
+            df_flt = df_flt[df_flt["estado_investigacao"].fillna("").astype(str).str.strip().isin(f_est)]
+        if f_ori:
+            df_flt = df_flt[df_flt["origem"].fillna("").astype(str).str.strip().isin(f_ori)]
+        if f_pri:
+            df_flt = df_flt[df_flt["prioridade"].fillna("").astype(str).str.strip().isin(f_pri)]
+        if f_emp:
+            df_flt = df_flt[df_flt["empresa"].fillna("").astype(str).str.strip().isin(f_emp)]
+        if f_prd:
+            df_flt = df_flt[df_flt["produto_harmonizado"].fillna("").astype(str).str.strip().isin(f_prd)]
 
+        st.caption(f"Mostrando **{len(df_flt)}** de **{len(df_incidentes_vivo)}** registros — clique em qualquer linha abaixo para abrir o formulário de edição.")
         if df_flt.empty:
-            st.warning("Nenhum registro encontrado para essa busca.")
+            st.warning("Nenhum registro encontrado para os filtros selecionados.")
         else:
-            opcs = df_flt["id_incidente"].tolist()[:200]
+            cols_view_t2 = [c for c in ["id_incidente", "processo_tramitacao_sei", "nro_siema", "estado_investigacao", "prioridade", "origem", "empresa", "produto_harmonizado", "municipio", "data_incidente", "servidor_responsavel"] if c in df_flt.columns]
+            ev_t2 = st.dataframe(
+                df_flt[cols_view_t2].head(500).reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+                height=260,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="tbl_tab2_inc",
+            )
+            if ev_t2 and getattr(ev_t2, "selection", None) and ev_t2.selection.rows:
+                st.session_state["selected_inc_id_edit"] = str(df_flt.iloc[ev_t2.selection.rows[0]]["id_incidente"])
+
+            opcs = df_flt["id_incidente"].tolist()[:500]
+            pre_id = st.session_state.get("selected_inc_id_edit", "")
+            idx_sel_t2 = opcs.index(pre_id) if pre_id in opcs else 0
             id_sel = st.selectbox(
-                "Selecione o incidente:",
+                "Incidente em edição:",
                 opcs,
+                index=idx_sel_t2,
                 format_func=lambda i: f"{i} | {df_flt.loc[df_flt['id_incidente']==i, 'processo_tramitacao_sei'].values[0]} | {df_flt.loc[df_flt['id_incidente']==i, 'estado_investigacao'].values[0]}",
             )
             row = df_flt[df_flt["id_incidente"] == id_sel].iloc[0].to_dict()
@@ -1100,9 +1239,9 @@ with tab5:
                 type="primary",
             )
 
-# === TAB 6: BIBLIOTECA NACIONAL, CATÁLOGOS & SEED DEMO ===
+# === TAB 6: BIBLIOTECA NACIONAL, CATÁLOGOS & EDIÇÃO POR LINHA ===
 with tab6:
-    st.subheader("Biblioteca Técnica de Referência (Opt-In) & Catálogos")
+    st.subheader("Biblioteca Técnica de Referência (Opt-In) & Catálogos Editáveis")
     st.caption(f"Base ativa: **{'SharePoint (SIGEAC_Incidentes)' if usar_sp_inc else 'SQLite Local'}** · Modelos: **{lib_store.modo_fonte}** · Unidade: **{sigla_unid}**")
     if (not usar_sp_inc) and perms["administrar_config"] and st.button("🧪 Carregar 5 registros sintéticos de demonstração (Seed Demo)"):
         from scripts.seed_demo import seed_demo
@@ -1112,11 +1251,12 @@ with tab6:
 
     t_b1, t_b2, t_b3, t_b4, t_b5 = st.tabs([
         "Índice da Biblioteca Nacional",
-        "Licenças Federais",
+        "Licenças Federais (Editar)",
+        f"Vocabulário {uf_ativa} (Editar)",
         f"Jurisdições ({uf_ativa})",
-        f"Vocabulário ({uf_ativa})",
-        "ONU + GHS (GitHub)",
+        "Produtos ONU/GHS/Lei 9.966 (Editar)",
     ])
+
     with t_b1:
         st.markdown("**Blocos de Produto:**")
         st.dataframe(pd.DataFrame(cat_nac.get("blocos_produto") or []), use_container_width=True, hide_index=True)
@@ -1124,19 +1264,149 @@ with tab6:
         st.dataframe(pd.DataFrame(cat_nac.get("blocos_bacia") or []), use_container_width=True, hide_index=True)
         st.markdown("**Templates Federais (E-mail e SEI):**")
         st.dataframe(pd.DataFrame((cat_nac.get("templates_email") or []) + (cat_nac.get("templates_sei") or [])), use_container_width=True, hide_index=True)
+
     with t_b2:
-        st.dataframe(pd.DataFrame(lics_nac), use_container_width=True, hide_index=True)
+        st.caption("Clique em qualquer linha da tabela para editar a licença/condicionante correspondente.")
+        df_lic = pd.DataFrame(lics_nac) if lics_nac else pd.DataFrame(columns=["cnpj", "empresa", "tipologia", "nro_lo", "processo_lo", "cond_comunicacao", "cond_relatorio", "prazo_relatorio_dias", "status"])
+        ev_lic = st.dataframe(df_lic, use_container_width=True, hide_index=True, height=280, on_select="rerun", selection_mode="single-row", key="tbl_lic_edit")
+        if ev_lic and getattr(ev_lic, "selection", None) and ev_lic.selection.rows and not df_lic.empty:
+            l_idx = ev_lic.selection.rows[0]
+            l_row = df_lic.iloc[l_idx].to_dict()
+            with st.form(f"form_lic_{l_idx}", border=True):
+                st.markdown(f"**Editando Licença:** `{l_row.get('cnpj','')}` — {l_row.get('empresa','')}")
+                lc1, lc2 = st.columns(2)
+                n_emp = lc1.text_input("Empresa:", value=str(l_row.get("empresa") or ""))
+                n_cnpj = lc2.text_input("CNPJ:", value=str(l_row.get("cnpj") or ""))
+                n_lo = lc1.text_input("Nº LO:", value=str(l_row.get("nro_lo") or ""))
+                n_plo = lc2.text_input("Processo LO:", value=str(l_row.get("processo_lo") or ""))
+                n_tip = lc1.text_input("Tipologia:", value=str(l_row.get("tipologia") or ""))
+                n_prz = lc2.number_input("Prazo Relatório (dias):", value=int(pd.to_numeric(l_row.get("prazo_relatorio_dias"), errors="coerce") or 30), min_value=1)
+                n_com = st.text_area("Condicionante Comunicação:", value=str(l_row.get("cond_comunicacao") or ""), height=70)
+                n_rel = st.text_area("Condicionante Relatório:", value=str(l_row.get("cond_relatorio") or ""), height=70)
+                n_sta = st.text_input("Status:", value=str(l_row.get("status") or "Vigente"))
+                if st.form_submit_button("💾 Salvar Alteração de Licença", type="primary"):
+                    novas_lics = [dict(x) for x in lics_nac]
+                    novas_lics[l_idx].update({
+                        "empresa": n_emp, "cnpj": n_cnpj, "nro_lo": n_lo, "processo_lo": n_plo,
+                        "tipologia": n_tip, "prazo_relatorio_dias": int(n_prz),
+                        "cond_comunicacao": n_com, "cond_relatorio": n_rel, "status": n_sta,
+                    })
+                    json_lic_out = json.dumps(novas_lics, ensure_ascii=False, indent=2)
+                    if perms["administrar_config"] and not usar_sp_arq:
+                        ok_l, msg_l = lib_store.write_text("biblioteca_nacional", "licencas_federais.json", json_lic_out, usuario_email=email_logado, permitir_biblioteca_nacional=True)
+                        if ok_l:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = msg_l
+                            st.rerun()
+                        else:
+                            st.error(msg_l)
+                    else:
+                        st.info("Na camada `biblioteca_nacional/` via SharePoint, a escrita é bloqueada pelo webhook por segurança. Baixe o JSON atualizado e substitua manualmente em `Documentos/Aplicativos/SIGEAC/biblioteca_nacional/licencas_federais.json`.")
+                        st.download_button("⬇️ Baixar licencas_federais.json atualizado", data=json_lic_out.encode("utf-8"), file_name="licencas_federais.json", mime="application/json")
+
     with t_b3:
+        if not vocab_json:
+            st.info("Nenhum `vocabulario.json` carregado para esta UF.")
+        else:
+            cats_v = [k for k, v in vocab_json.items() if isinstance(v, list)]
+            cat_sel = st.selectbox("Categoria do Vocabulário:", cats_v, key="voc_cat_sel")
+            itens_v = list(vocab_json.get(cat_sel) or [])
+            df_voc = pd.DataFrame({"Item": itens_v})
+            st.caption("Clique em uma linha para editar ou excluir o termo — depois salve direto em `unidades/<UF>/vocabulario.json`.")
+            ev_voc = st.dataframe(df_voc, use_container_width=True, hide_index=True, height=240, on_select="rerun", selection_mode="single-row", key="tbl_voc_edit")
+
+            vc1, vc2 = st.columns(2)
+            with vc1:
+                if ev_voc and getattr(ev_voc, "selection", None) and ev_voc.selection.rows:
+                    v_idx = ev_voc.selection.rows[0]
+                    novo_termo = st.text_input("Editar termo selecionado:", value=str(itens_v[v_idx]), key=f"voc_ed_{cat_sel}_{v_idx}")
+                    b_s, b_d = st.columns(2)
+                    if b_s.button("💾 Atualizar Termo", disabled=not perms["concluir_arquivar"], key="btn_voc_upd"):
+                        voc_novo = dict(vocab_json)
+                        voc_novo[cat_sel] = list(itens_v)
+                        voc_novo[cat_sel][v_idx] = novo_termo.strip()
+                        ok_v, msg_v = lib_store.write_text("unidades", "vocabulario.json", json.dumps(voc_novo, ensure_ascii=False, indent=2), usuario_email=email_logado, uf=uf_ativa)
+                        if ok_v:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = msg_v
+                            st.rerun()
+                        else:
+                            st.error(msg_v)
+                    if b_d.button("🗑️ Remover Termo", disabled=not perms["concluir_arquivar"], key="btn_voc_del"):
+                        voc_novo = dict(vocab_json)
+                        voc_novo[cat_sel] = [x for i, x in enumerate(itens_v) if i != v_idx]
+                        ok_v, msg_v = lib_store.write_text("unidades", "vocabulario.json", json.dumps(voc_novo, ensure_ascii=False, indent=2), usuario_email=email_logado, uf=uf_ativa)
+                        if ok_v:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = msg_v
+                            st.rerun()
+                        else:
+                            st.error(msg_v)
+            with vc2:
+                add_termo = st.text_input("Adicionar novo termo à categoria:", value="", key=f"voc_add_{cat_sel}")
+                if st.button("➕ Adicionar Termo", disabled=(not perms["concluir_arquivar"] or not add_termo.strip()), key="btn_voc_add"):
+                    voc_novo = dict(vocab_json)
+                    voc_novo[cat_sel] = list(itens_v) + [add_termo.strip()]
+                    ok_v, msg_v = lib_store.write_text("unidades", "vocabulario.json", json.dumps(voc_novo, ensure_ascii=False, indent=2), usuario_email=email_logado, uf=uf_ativa)
+                    if ok_v:
+                        _cached_camada_config.clear()
+                        st.session_state["_sigeac_toast"] = msg_v
+                        st.rerun()
+                    else:
+                        st.error(msg_v)
+
+    with t_b4:
         if jurs_json:
             st.caption(f"{len(jurs_json)} municípios carregados de `unidades/{uf_ativa}/jurisdicoes.json`.")
             st.dataframe(pd.DataFrame(list(jurs_json.values())), use_container_width=True, hide_index=True)
         else:
             st.info("Nenhum `jurisdicoes.json` carregado para esta UF.")
-    with t_b4:
-        if vocab_json:
-            res_voc = [{"Categoria": k, "Qtd_Itens": len(v), "Amostra": ", ".join(map(str, v[:4]))} for k, v in vocab_json.items() if isinstance(v, list)]
-            st.dataframe(pd.DataFrame(res_voc), use_container_width=True, hide_index=True)
-        else:
-            st.info("Nenhum `vocabulario.json` carregado para esta UF.")
+
     with t_b5:
-        st.dataframe(pd.DataFrame(load_onu_table().values()), use_container_width=True, hide_index=True)
+        st.caption("Clique em uma linha da tabela **ONU + GHS** para consultar ou editar os parâmetros de risco.")
+        onu_list = list(load_onu_table().values())
+        df_onu = pd.DataFrame(onu_list)
+        ev_onu = st.dataframe(df_onu, use_container_width=True, hide_index=True, height=280, on_select="rerun", selection_mode="single-row", key="tbl_onu_edit")
+        if ev_onu and getattr(ev_onu, "selection", None) and ev_onu.selection.rows and not df_onu.empty:
+            o_idx = ev_onu.selection.rows[0]
+            o_row = df_onu.iloc[o_idx].to_dict()
+            with st.form(f"form_onu_{o_idx}", border=True):
+                st.markdown(f"**Editando Produto ONU `{o_row.get('nro_onu','')}`:** {o_row.get('nome_produto','')}")
+                oc1, oc2, oc3 = st.columns(3)
+                o_nome = oc1.text_input("Nome do Produto:", value=str(o_row.get("nome_produto") or ""))
+                o_cls = oc2.text_input("Classe ONU:", value=str(o_row.get("classe_onu") or ""))
+                o_ghs = oc3.text_input("Frases GHS:", value=str(o_row.get("frases_ghs") or ""))
+                o_9966 = oc1.selectbox("Classe Lei 9.966 (opcional):", ["", "A", "B", "C", "D", "OS"], index=0)
+                o_lim = oc2.text_input("Limite / Observação:", value=str(o_row.get("observacao") or ""))
+                if st.form_submit_button("💾 Salvar override em blocos_local/ ou baixar CSV", type="primary"):
+                    df_onu_upd = df_onu.copy()
+                    df_onu_upd.at[o_idx, "nome_produto"] = o_nome
+                    df_onu_upd.at[o_idx, "classe_onu"] = o_cls
+                    df_onu_upd.at[o_idx, "frases_ghs"] = o_ghs
+                    if "observacao" in df_onu_upd.columns:
+                        df_onu_upd.at[o_idx, "observacao"] = o_lim
+                    if perms["laudo_modular"] and o_nome.strip():
+                        ok_op, msg_op = lib_store.save_new_product_block_to_unit(
+                            o_nome.strip(),
+                            {
+                                "nro_onu": str(o_row.get("nro_onu") or ""),
+                                "classe_onu": o_cls,
+                                "frases_ghs": o_ghs,
+                                "classe_9966": o_9966 or "Sem Informação",
+                                "oleoso": "Oleoso" if o_9966 == "A" else "Não Oleoso",
+                                "parecer_ref": o_lim or "Conforme catálogo ONU/GHS",
+                                "tipo_produto": f"<p class='Texto_Justificado'>{o_nome} (ONU {o_row.get('nro_onu','')}, Classe {o_cls}, GHS {o_ghs}).</p>",
+                                "interacao_marinha": "<p class='Texto_Justificado'></p>",
+                                "dispersao": "<p class='Texto_Justificado'></p>",
+                                "dimensao_dano": "<p class='Texto_Justificado'></p>",
+                                "sancoes_cabiveis": "",
+                                "legislacao_aplicavel": "",
+                                "referencias": "",
+                            },
+                            uf_ativa, unit_cfg, email_logado,
+                        )
+                        if ok_op:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = msg_op
+                            st.rerun()
+                    st.download_button("⬇️ Baixar onu_ghs.csv atualizado (p/ GitHub)", data=df_onu_upd.to_csv(index=False).encode("utf-8"), file_name="onu_ghs.csv", mime="text/csv")
