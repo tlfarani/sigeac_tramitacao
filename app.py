@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.6 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.7 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -59,6 +59,7 @@ from core.doc_generator import (
 )
 from core.geo_marinho import analisar_ponto_marinho
 from core.geo_offline import construir_mapa_incidentes_plotly
+from core.geo_terrestre import analisar_ponto_terrestre, viaprev_fonte_configurada
 from core.library_store import SigeacLibraryStore
 from core.risk_engine import evaluate_risk, evaluate_risk_multi, load_onu_table
 from core.router import route_incident
@@ -114,11 +115,21 @@ def _cached_read_json(url_arq: str, wh_key: str, usar_sp: bool, escopo: str, sub
     return data if (ok and isinstance(data, dict)) else {}
 
 
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_geo_terrestre(lat: float, lon: float, uf: str, gh_base: str, gh_token: str):
+    return analisar_ponto_terrestre(
+        lat=lat, lon=lon, uf=uf,
+        github_base_url=gh_base, github_token=gh_token,
+    )
+
+
 def _limpar_todos_caches():
     _cached_bases_sispnapa.clear()
     _cached_camada_config.clear()
     _cached_read_text.clear()
     _cached_read_json.clear()
+    _cached_geo_terrestre.clear()
     st.session_state.pop("df_incidentes_sp", None)
     st.session_state.pop("df_incidentes_sp_ok", None)
 
@@ -158,14 +169,21 @@ LOCAL_MODE = os.environ.get("SIGEAC_LOCAL_MODE", "").strip() == "1"
 
 try:
     pa_sec = st.secrets.get("power_automate", {})
+    vp_sec = st.secrets.get("viaprev", {})
     creds = carregar_credenciais_secrets(st.secrets)
     creds["url_arquivos"] = str(pa_sec.get("URL_FLOW_ARQUIVOS", "") or "").strip()
+    viaprev_cfg = {
+        "github_base_url": str(vp_sec.get("GITHUB_BASE_URL", "") or "").strip(),
+        "github_token": str(vp_sec.get("GITHUB_TOKEN", "") or "").strip(),
+        "app_url": str(vp_sec.get("APP_URL", "") or "").strip(),
+    }
 except Exception:
     creds = {
         "url_equipes": "", "url_unidades": "", "url_otp": "",
         "url_incidentes": "", "url_arquivos": "", "webhook_key": "",
         "admins": [], "overrides_perfis": {},
     }
+    viaprev_cfg = {"github_base_url": "", "github_token": "", "app_url": ""}
 
 if LOCAL_MODE:
     st.session_state.setdefault("autenticado", True)
@@ -284,6 +302,8 @@ if fluxos_cfg.get("ativo") and fluxos_cfg.get("regras"):
     st.sidebar.caption(f"🧭 Fluxos: **{len(fluxos_cfg['regras'])} regra(s) de {uf_ativa}**")
 else:
     st.sidebar.caption("🧭 Fluxos: **Modo Livre** *(sem regras locais)*")
+vp_ativo = viaprev_fonte_configurada(github_base_url=viaprev_cfg["github_base_url"])
+st.sidebar.caption(f"🚊 ViaPrev Geo: **{'Conectado (Sob Demanda)' if vp_ativo else 'Manual (configure [viaprev])'}**")
 
 st.sidebar.markdown(f"👤 **{nome_usuario}**")
 operador_nome = st.sidebar.text_input("Remetente (E-mails)", value=nome_usuario or eq_cfg.get("apoio_nome", "Apoio"))
@@ -587,7 +607,30 @@ with tab1:
             geo_nivel, contido_impermeavel, cetesb_atuou = 1, False, False
         else:
             profundidade, dist_costa_km = "0-500", None
-            geo_nivel = st.select_slider("Sensibilidade Geo (ViaPrev — 0 a 4)", options=[0, 1, 2, 3, 4], value=1)
+            geo_terr = {"ok": False}
+            if (lat_dec != 0.0 or lon_dec != 0.0) and vp_ativo:
+                with st.spinner("Consultando camadas ViaPrev (bbox sob demanda)..."):
+                    geo_terr = _cached_geo_terrestre(
+                        round(float(lat_dec), 5),
+                        round(float(lon_dec), 5),
+                        uf_ativa,
+                        viaprev_cfg["github_base_url"],
+                        viaprev_cfg["github_token"],
+                    )
+            geo_default = int(geo_terr["geo_nivel"]) if geo_terr.get("ok") else 1
+            sld_key = f"geo_sld_{round(float(lat_dec), 4)}_{round(float(lon_dec), 4)}_{geo_default}"
+            geo_nivel = st.select_slider("Sensibilidade Geo (ViaPrev — 0 a 4)", options=[0, 1, 2, 3, 4], value=geo_default, key=sld_key)
+            if geo_terr.get("ok"):
+                st.caption(f"🚊 **ViaPrev (Nível {geo_terr['geo_nivel']}):** {geo_terr['resumo']}")
+                with st.expander("Detalhes espaciais ViaPrev"):
+                    for j_vp in geo_terr.get("justificativas", []):
+                        st.write(f"- {j_vp}")
+                    if geo_terr.get("telemetria"):
+                        st.dataframe(pd.DataFrame(geo_terr["telemetria"]), use_container_width=True, hide_index=True)
+            elif vp_ativo and (lat_dec != 0.0 or lon_dec != 0.0) and geo_terr.get("erro"):
+                st.caption(f"⚠️ ViaPrev: {geo_terr['erro']}")
+            if viaprev_cfg.get("app_url"):
+                st.link_button("🚊 Abrir ViaPrev (Planejar Vistoria)", viaprev_cfg["app_url"], use_container_width=True)
             contido_impermeavel = st.checkbox("Contido em asfalto/canaleta impermeável", value=(ambiente_sensivel == "Nenhum"))
             cetesb_atuou = st.checkbox(f"{unit_cfg.get('oema_sigla', 'OEMA')} atuou no local (Redutor -1 pt em Rodovias)", value=False)
     with c3:
@@ -929,6 +972,8 @@ with tab2:
             )
             row = df_flt[df_flt["id_incidente"] == id_sel].iloc[0].to_dict()
             st.caption(f"**Empresa:** {row.get('empresa','-')} | **Origem:** {row.get('origem','-')} | **Prioridade:** {row.get('prioridade','-')} | **Status atual:** `{row.get('estado_investigacao','-')}`")
+            if viaprev_cfg.get("app_url") and str(row.get("origem") or "") not in ORIGENS_MARINHAS:
+                st.link_button("🚊 Planejar Vistoria no ViaPrev", viaprev_cfg["app_url"])
 
             if not perms["editar_andamento_inicial"]:
                 st.info("👁️ Modo somente leitura (Perfil **Visualização**).")
