@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.3 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.6 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -57,6 +57,7 @@ from core.doc_generator import (
     render_email_from_text,
     render_html_from_text,
 )
+from core.geo_marinho import analisar_ponto_marinho
 from core.geo_offline import construir_mapa_incidentes_plotly
 from core.library_store import SigeacLibraryStore
 from core.risk_engine import evaluate_risk, evaluate_risk_multi, load_onu_table
@@ -398,7 +399,7 @@ with tab1:
         emp_db = lookup_empresa(cnpj) if cnpj else None
         if not emp_db and cnpj:
             emp_db = _lookup_licenca_fallback(cnpj, lics_nac)
-        empresa = st.text_input("Empresa", value=(emp_db["empresa"] if emp_db else ""))
+        empresa = st.text_input("Empresa", value=(emp_db["empresa"] if (emp_db and emp_db.get("empresa")) else parsed.get("empresa", "")))
         lic_opts = ["Federal", "Estadual", "Municipal"]
         lic_def = (emp_db.get("licenciamento") if emp_db and emp_db.get("licenciamento") in lic_opts else parsed.get("licenciamento", "Federal"))
         licenciamento = st.selectbox("Competência Licenciamento", lic_opts, index=lic_opts.index(lic_def) if lic_def in lic_opts else 0)
@@ -412,16 +413,26 @@ with tab1:
         localidade = st.text_input("Localidade (Km / Trecho / Porto)", value=parsed.get("localidade", ""))
         lat_dec = st.number_input("Latitude (SIRGAS2000)", value=float(parsed.get("lat_dec") or 0.0), format="%.6f")
         lon_dec = st.number_input("Longitude (SIRGAS2000)", value=float(parsed.get("lon_dec") or 0.0), format="%.6f")
+
+        geo_mar = analisar_ponto_marinho(lat_dec, lon_dec) if (origem in ORIGENS_MARINHAS and (lat_dec != 0.0 or lon_dec != 0.0)) else {"ok": False}
         bacias_opts = [""] + (vocab_json.get("bacias") or ["Bacia de Santos", "Bacia de Campos", "Outras Bacias"])
-        for extra_b in ["Bacia do Espírito Santo", "Bacia Potiguar", "Margem Equatorial"]:
+        for extra_b in ["Bacia do Espírito Santo", "Bacia Potiguar", "Margem Equatorial", "Bacia de Sergipe-Alagoas", "Bacia de Pelotas"]:
             if extra_b not in bacias_opts:
                 bacias_opts.append(extra_b)
-        bacia_def = (unit_cfg.get("bacias_jurisdicao") or [""])[0] if origem in ORIGENS_MARINHAS else ""
+        bacia_geo = str(geo_mar.get("bacia") or "").strip() if geo_mar.get("ok") else ""
+        bacia_txt = str(parsed.get("bacia") or "").strip()
+        bacia_def = bacia_geo or bacia_txt or ((unit_cfg.get("bacias_jurisdicao") or [""])[0] if origem in ORIGENS_MARINHAS else "")
+        if bacia_def and bacia_def not in bacias_opts:
+            bacias_opts.append(bacia_def)
         b_idx = bacias_opts.index(bacia_def) if bacia_def in bacias_opts else (1 if origem in ORIGENS_MARINHAS else 0)
         bacia = st.selectbox("Bacia Sedimentar (Offshore)", bacias_opts, index=b_idx)
 
     if emp_db and emp_db.get("nro_lo"):
         st.info(f"**Licença no catálogo:** `{emp_db['nro_lo']}` | **Relatório:** {emp_db.get('cond_relatorio', '-')}")
+    bacias_uf = [b.lower() for b in (unit_cfg.get("bacias_jurisdicao") or [])]
+    if origem in ORIGENS_MARINHAS and bacia and bacias_uf and (bacia.lower() not in bacias_uf):
+        uf_def_msg = f" (costa defrontante: {geo_mar.get('mun_costa')})" if geo_mar.get("ok") and geo_mar.get("mun_costa") else ""
+        st.warning(f"⚠️ **Alerta de Circunscrição:** incidente localizado em **{bacia}**{uf_def_msg}, fora das bacias configuradas para **{sigla_unid}** (`{', '.join(unit_cfg.get('bacias_jurisdicao') or [])}`). Confirme se o processo pertence à sua unidade.")
 
     procs_cons = set(unit_cfg.get("processos_consolidados_ids") or [])
     if processo_sei or nro_siema:
@@ -569,7 +580,10 @@ with tab1:
         if origem in ORIGENS_MARINHAS:
             prof_opts = vocab_json.get("faixas_profundidade") or ["0-500", "501 - 1000", "1001 - 1500", "1501 - 2000", "2001 - 2500", "Sem Informação"]
             profundidade = st.selectbox("Profundidade (m)", prof_opts)
-            dist_costa_km = st.number_input("Distância da Costa (km)", value=100.0, min_value=0.0)
+            dist_auto = float(geo_mar["dist_costa_km"]) if (geo_mar.get("ok") and geo_mar.get("dist_costa_km") is not None) else 100.0
+            dist_costa_km = st.number_input("Distância da Costa (km)", value=dist_auto, min_value=0.0)
+            if geo_mar.get("ok"):
+                st.caption(f"⚓ **ProMar:** {geo_mar['dist_costa_km']} km de **{geo_mar['mun_costa']}** · Bacia: **{geo_mar['bacia'] or 'Fora de bacia'}**")
             geo_nivel, contido_impermeavel, cetesb_atuou = 1, False, False
         else:
             profundidade, dist_costa_km = "0-500", None
@@ -632,7 +646,10 @@ with tab1:
         "quantidade": quantidade,
         "unidade": unidade,
         "profundidade": profundidade,
+        "mun_costa": (geo_mar.get("mun_costa", "") if geo_mar.get("ok") else ""),
         "dist_costa_km": dist_costa_km,
+        "campo_bloco": parsed.get("campo_bloco", ""),
+        "instalacao": parsed.get("instalacao", ""),
         "ambiente_sensivel": ambiente_sensivel,
         "contido_impermeavel": contido_impermeavel,
         "geo_nivel": geo_nivel,
