@@ -1,4 +1,4 @@
-"""Motor Duplo de Gestão de Risco: Marinho (Lei 9.966/2000) e Terrestre (ONU + GHS + Geo + CETESB)."""
+"""Motor Duplo de Gestão de Risco (v1.9): Marinho (Lei 9.966/2000) e Terrestre Híbrido (Foco no Risco Real)."""
 
 import csv
 import os
@@ -33,6 +33,12 @@ FATOR_PROFUNDIDADE = {
     "2001 - 2500": 9.57 / 55.27,
 }
 
+# Matriz Terrestre Híbrida (v1.9 — Foco no Risco Real):
+# Limiar base (solo comum, geo 0–1, fora de contenção) dividido pelo fator espacial (geo 2: ÷2 | geo 3: ÷5 | geo 4: ÷10)
+LIMITES_TERRESTRES_M3 = {4: 0.5, 3: 10.0, 2: 40.0, 1: 150.0}
+LIMITES_TERRESTRES_T = {4: 5.0, 3: 25.0, 2: 100.0, 1: 400.0}
+FATOR_ESPACIAL_TERRESTRE = {0: 1.0, 1: 1.0, 2: 2.0, 3: 5.0, 4: 10.0}
+
 
 def load_onu_table() -> Dict[str, Dict[str, Any]]:
     table = {}
@@ -49,6 +55,79 @@ def load_onu_table() -> Dict[str, Dict[str, Any]]:
                     "observacao": row["observacao"],
                 }
     return table
+
+
+def _classificar_produto_terrestre(
+    produto_nome: str,
+    onu_clean: str,
+    onu_info: Optional[Dict[str, Any]],
+    cls_onu: str,
+    ghs_up: str,
+    classe_9966: str = "",
+) -> Tuple[int, str, bool]:
+    """
+    Retorna (s_prod [1..4], justificativa, gatilho_classe_critica).
+    Ordem de prioridade:
+      1) ONU oficial (onu_ghs.csv)
+      2) Classe ONU / GHS informada
+      3) Palavras-chave saneadas (sem falso positivo em 'coque verde' / 'óleo vegetal')
+      4) Fallback opcional pela coluna legada ClassePerigo9966 (quando texto vazio/genérico)
+    """
+    nome_low = (produto_nome or "").lower().strip()
+    c9 = (classe_9966 or "").strip()
+
+    if onu_info:
+        sp = int(onu_info["score_terrestre"])
+        ghs_eff = ghs_up or onu_info["frases_ghs"].upper()
+        return (
+            sp,
+            f"Produto ONU {onu_clean} ({onu_info['nome_produto']}, Classe {cls_onu}, GHS {ghs_eff or 'N/I'}): {sp} pts.",
+            bool(onu_info["gatilho_direto"]),
+        )
+
+    if cls_onu.startswith(("1", "2.3", "6.1", "7")) or any(h in ghs_up for h in ("H400", "H410", "H300", "H310", "H330")):
+        return (
+            4,
+            f"Classe ONU '{cls_onu}' / GHS '{ghs_up}' de alta periculosidade: 4 pts.",
+            cls_onu.startswith(("1", "2.3", "6.1", "7")),
+        )
+
+    # Exclusões explícitas antes de palavras-chave perigosas (evita falso positivo em 'Coque verde de petróleo' e 'Óleo vegetal')
+    if any(k in nome_low for k in (
+        "coque verde", "óleo vegetal", "oleo vegetal", "soja", "milho", "açúcar", "acucar",
+        "celulose", "brita", "rocha fosf", "grão", "grao", "farelo", "cloreto de pot",
+        "carbonato de c", "cimento", "vinhaça", "vinhaca",
+    )):
+        return 1, f"Granel/carga não perigosa ('{produto_nome}'): 1 pt.", False
+
+    if any(k in nome_low for k in ("amianto", "condensado de gás", "condensado de gas")):
+        return 4, f"Substância crítica/tóxica ('{produto_nome}'): 4 pts.", True
+
+    if any(k in nome_low for k in (
+        "diesel", "gasolina", "ácido", "acido", "soda", "hidróxido", "hidroxido",
+        "hipoclorito", "agrotóxico", "agrotoxico", "petróleo", "petroleo", "querosene",
+        "solvente", "vlsfo", "mf-380", "combustível marítimo", "combustivel maritimo",
+        "piche", "olefina", "hexeno", "metanol", "produto oleoso",
+    )):
+        if "fosfórico" in nome_low or "fosforico" in nome_low or "acético" in nome_low or "acetico" in nome_low:
+            return 3, f"Corrosivo moderado ('{produto_nome}'): 3 pts.", False
+        return 4, f"Produto '{produto_nome}' enquadrado como perigoso/oleoso crítico: 4 pts.", False
+
+    if cls_onu.startswith(("2.1", "3", "4", "5", "8")) or "H411" in ghs_up or any(k in nome_low for k in (
+        "etanol", "álcool", "alcool", "enxofre", "nitrato", "glp", "gnc",
+        "tinta", "pintura", "água oxigenada", "agua oxigenada",
+    )):
+        return 3, f"Produto '{produto_nome}' (inflamável/corrosivo/oxidante moderado): 3 pts.", False
+
+    # Fallback para registros históricos sem ONU e com nome vazio/genérico
+    if c9 in {"A", "Nociva - Bioacumulativa"}:
+        return 4, f"Classificação legada '{c9}' (sem ONU): 4 pts.", False
+    if c9 in {"B", "C", "Nociva - Não Bioacumulativa"}:
+        return 3, f"Classificação legada '{c9}' (sem ONU): 3 pts.", False
+    if c9 in {"OS", "Não Nociva - Não Bioacumulativa", "Não Perigoso"}:
+        return 1, f"Classificação legada '{c9}' (sem ONU): 1 pt.", False
+
+    return 2, f"Óleo lubrificante/Classe 9 leve ou produto sem FDS/ONU ('{produto_nome or 'N/I'}'): 2 pts (precaução).", False
 
 
 def evaluate_marine_risk(
@@ -132,8 +211,14 @@ def evaluate_terrestrial_risk(
     explosao_incendio: bool = False,
     obito_evacuacao_abastecimento: bool = False,
     cetesb_atuou: bool = False,
+    classe_9966: str = "",
 ) -> Dict[str, Any]:
-    """Matriz Terrestre v2 (ONU ANTT 5.998/2022 + GHS NBR 14725 + Geo ViaPrev + Redutor CETESB)."""
+    """
+    Matriz Terrestre Híbrida v1.9 ('Foco no Risco Real'):
+      - Limiares base (geo 0–1): Cl.4 = 0,5 m³|5 t | Cl.3 = 10 m³|25 t | Cl.2 = 40 m³|100 t | Cl.1 = 150 m³|400 t
+      - Fator espacial ViaPrev:  geo 0–1 = ÷1 | geo 2 = ÷2 | geo 3 = ÷5 | geo 4 = ÷10
+      - Gatilho direto se quantidade >= limiar efetivo fora de contenção impermeável.
+    """
     onu_db = load_onu_table()
     onu_clean = "".join(c for c in str(nro_onu or "") if c.isdigit())
     onu_info = onu_db.get(onu_clean)
@@ -141,63 +226,67 @@ def evaluate_terrestrial_risk(
     justificativas: List[str] = []
     gatilhos: List[str] = []
 
-    nome_low = (produto_nome or "").lower()
-    ghs_up = (frases_ghs or "").upper()
+    ghs_up = (frases_ghs or (onu_info["frases_ghs"] if onu_info else "")).upper()
     cls_onu = (classe_onu or (onu_info["classe_onu"] if onu_info else "")).strip()
 
-    if onu_info:
-        s_prod = onu_info["score_terrestre"]
-        ghs_up = ghs_up or onu_info["frases_ghs"].upper()
-        justificativas.append(f"Produto ONU {onu_clean} ({onu_info['nome_produto']}, Classe {cls_onu}, GHS {ghs_up or 'N/I'}): {s_prod} pts.")
-        if onu_info["gatilho_direto"] and not contido_impermeavel:
-            gatilhos.append(f"ONU {onu_clean} (Classe {cls_onu}) liberado fora de contenção.")
-    else:
-        if cls_onu.startswith(("1", "2.3", "6.1", "7")) or any(h in ghs_up for h in ("H400", "H410", "H300", "H310", "H330")):
-            s_prod = 4
-            justificativas.append(f"Classe ONU '{cls_onu}' / GHS '{ghs_up}' de alta periculosidade: 4 pts.")
-            if cls_onu.startswith(("1", "2.3", "6.1", "7")) and not contido_impermeavel:
-                gatilhos.append(f"Classe ONU {cls_onu} liberada fora de contenção.")
-        elif any(k in nome_low for k in ("diesel", "gasolina", "ácido", "acido", "soda", "hidróxido", "hidroxido", "hipoclorito", "agrotóxico", "petróleo", "querosene", "solvente")):
-            s_prod = 4
-            justificativas.append(f"Produto '{produto_nome}' enquadrado como perigoso/oleoso crítico: 4 pts.")
-        elif cls_onu.startswith(("2.1", "3", "4", "5", "8")) or "H411" in ghs_up or any(k in nome_low for k in ("etanol", "álcool", "alcool", "enxofre", "nitrato", "glp", "gnc", "tinta")):
-            s_prod = 3
-            justificativas.append(f"Produto '{produto_nome}' (inflamável/corrosivo/oxidante moderado): 3 pts.")
-        elif any(k in nome_low for k in ("soja", "milho", "açúcar", "acucar", "celulose", "brita", "rocha fosf", "grão", "grao", "farelo")):
-            s_prod = 1
-            justificativas.append(f"Granel/carga seca não perigosa (Não ONU — '{produto_nome}'): 1 pt.")
-        else:
-            s_prod = 2
-            justificativas.append(f"Óleo lubrificante/Classe 9 leve ou produto ainda sem FDS/ONU ('{produto_nome or 'N/I'}'): 2 pts (precaução).")
+    s_prod, just_p, gat_classe = _classificar_produto_terrestre(
+        produto_nome=produto_nome,
+        onu_clean=onu_clean,
+        onu_info=onu_info,
+        cls_onu=cls_onu,
+        ghs_up=ghs_up,
+        classe_9966=classe_9966,
+    )
+    justificativas.append(just_p)
+    if gat_classe and not contido_impermeavel:
+        gatilhos.append(f"Substância crítica (ONU {onu_clean or cls_onu or produto_nome}) liberada fora de contenção.")
 
+    s_geo = max(0, min(4, int(geo_nivel)))
+    fator_esp = FATOR_ESPACIAL_TERRESTRE[s_geo]
+    geo_labels = {
+        0: "Fora de área sensível e > 500 m de drenagem (0 pt, ÷1)",
+        1: "Solo comum / faixa de domínio sem sensibilidade imediata (1 pt, ÷1)",
+        2: "Área urbana, APA (Uso Sustentável) ou 100–500 m de corpo d'água (2 pts, ÷2)",
+        3: "APP, < 100 m de curso d'água ou Zona de Amortecimento de UC PI (3 pts, ÷5)",
+        4: "Dentro de UC de Proteção Integral, Manancial ou Terra Indígena (4 pts, ÷10)",
+    }
+    justificativas.append(f"Sensibilidade espacial: {geo_labels.get(s_geo, f'{s_geo} pts')}.")
+
+    # Volume / Massa com Limiar Efetivo (Classe × Fator Espacial)
     qtd = float(quantidade or 0.0)
     u = (unidade or "m3").strip().lower()
+    limiar_efetivo: Optional[float] = None
+    razao_limiar: float = 0.0
+
     if contido_impermeavel or qtd <= 0 or (ambiente_sensivel or "").lower() == "nenhum":
         s_vol = 0
         justificativas.append("Sem vazamento significativo ou contido em superfície impermeável: 0 pt.")
-    elif u in {"m3", "m³"}:
-        s_vol = 1 if qtd < 0.2 else (2 if qtd <= 2.0 else 3)
-        justificativas.append(f"Volume líquido {qtd} m³: {s_vol} pt(s).")
-    elif u == "t":
-        if s_prod >= 3:
-            s_vol = 1 if qtd < 1.0 else (2 if qtd <= 10.0 else 3)
-            justificativas.append(f"Massa sólida perigosa {qtd} t: {s_vol} pt(s).")
+    elif u in {"m3", "m³", "t"}:
+        lim_base = LIMITES_TERRESTRES_M3[s_prod] if u in {"m3", "m³"} else LIMITES_TERRESTRES_T[s_prod]
+        limiar_efetivo = lim_base / fator_esp
+        razao_limiar = qtd / max(limiar_efetivo, 1e-9)
+        if razao_limiar >= 10.0:
+            s_vol = 5
+        elif razao_limiar >= 5.0:
+            s_vol = 4
+        elif razao_limiar >= 1.0:
+            s_vol = 3
+        elif razao_limiar >= 0.25:
+            s_vol = 2
         else:
-            s_vol = 1 if qtd < 30.0 else (2 if qtd <= 150.0 else 3)
-            justificativas.append(f"Massa de granel não perigoso {qtd} t: {s_vol} pt(s).")
+            s_vol = 1
+        unid_lbl = "m³" if u in {"m3", "m³"} else "t"
+        justificativas.append(
+            f"Volume/Massa: {qtd:g} {unid_lbl} vs. limiar efetivo {limiar_efetivo:g} {unid_lbl} "
+            f"(base {lim_base:g} ÷ {int(fator_esp)}) → {razao_limiar:.2f}× ({s_vol} pt(s))."
+        )
+        if razao_limiar >= 1.0:
+            gatilhos.append(
+                f"Volume/massa ({qtd:g} {unid_lbl}) atingiu ou excedeu o limiar efetivo ({limiar_efetivo:g} {unid_lbl} — {razao_limiar:.1f}×)."
+            )
     else:
         s_vol = 1
-        justificativas.append(f"Quantidade declarada ({qtd} {u}): 1 pt.")
-
-    s_geo = max(0, min(4, int(geo_nivel)))
-    geo_labels = {
-        0: "Fora de área sensível e > 500 m de drenagem (0 pt)",
-        1: "Solo comum / faixa de domínio sem sensibilidade imediata (1 pt)",
-        2: "Área urbana, APA (Uso Sustentável) ou 100–500 m de corpo d'água (2 pts)",
-        3: "APP, < 100 m de curso d'água ou Zona de Amortecimento de UC (3 pts)",
-        4: "Dentro de UC de Proteção Integral, Manancial ou Terra Indígena (4 pts)",
-    }
-    justificativas.append(f"Sensibilidade espacial: {geo_labels.get(s_geo, f'{s_geo} pts')}.")
+        justificativas.append(f"Quantidade declarada ({qtd:g} {u}): 1 pt.")
 
     s_agrav = 0
     if omissao_ou_recusa:
@@ -220,14 +309,11 @@ def evaluate_terrestrial_risk(
     atingiu_agua_ou_uc_pi = any(k in amb_low for k in ("rio", "córrego", "lago", "manancial", "abastecimento", "unidade de conservação federal")) or s_geo == 4
     if s_prod >= 3 and atingiu_agua_ou_uc_pi and not contido_impermeavel:
         gatilhos.append("Produto perigoso (ONU/GHS 3–4 pts) atingindo corpo hídrico, manancial, UC de Proteção Integral ou Terra Indígena.")
-    if s_prod == 4 and not contido_impermeavel:
-        if (u in {"m3", "m³"} and qtd >= 0.5) or (u == "t" and qtd >= 5.0):
-            gatilhos.append(f"Produto crítico (4 pts) com volume/massa >= limiar ({qtd} {u}) em solo não impermeabilizado.")
 
     redutor = 0
     if origem == "Rodovia" and cetesb_atuou and not gatilhos:
         redutor = 1
-        justificativas.append("Redutor Rodovia com atuação confirmada da CETESB no local: -1 pt.")
+        justificativas.append("Redutor Rodovia com atuação confirmada do órgão estadual (OEMA) no local: -1 pt.")
 
     score_final = max(0, s_prod + s_vol + s_geo + s_agrav - redutor)
 
@@ -242,10 +328,12 @@ def evaluate_terrestrial_risk(
         prio = "Não Prioritário"
 
     return {
-        "motor": "Terrestre (ONU + GHS + Geo)",
+        "motor": "Terrestre Híbrido (ONU + GHS + Limiar × Geo)",
         "prioridade": prio,
         "nivel_risco": nivel,
         "score": float(score_final),
+        "limiar_efetivo": limiar_efetivo,
+        "razao_limiar": round(razao_limiar, 2) if limiar_efetivo else None,
         "gatilhos": gatilhos,
         "justificativas": justificativas,
         "componentes": {"produto": s_prod, "volume": s_vol, "geo": s_geo, "agravantes": s_agrav, "redutor_cetesb": redutor},
@@ -281,6 +369,7 @@ def evaluate_risk(params: Dict[str, Any]) -> Dict[str, Any]:
         explosao_incendio=bool(params.get("explosao_incendio") or params.get("sinal_explosao_incendio")),
         obito_evacuacao_abastecimento=bool(params.get("obito_evacuacao_abastecimento")),
         cetesb_atuou=bool(params.get("cetesb_atuou")),
+        classe_9966=params.get("classe_perigo_9966", ""),
     )
 
 
