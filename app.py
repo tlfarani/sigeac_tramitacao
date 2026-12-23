@@ -59,7 +59,7 @@ from core.doc_generator import (
 )
 from core.geo_offline import construir_mapa_incidentes_plotly
 from core.library_store import SigeacLibraryStore
-from core.risk_engine import evaluate_risk, load_onu_table
+from core.risk_engine import evaluate_risk, evaluate_risk_multi, load_onu_table
 from core.router import route_incident
 from core.sei_parser import parse_sei_bundle
 from core.sharepoint_store import (
@@ -95,7 +95,8 @@ def _cached_camada_config(url_arq: str, wh_key: str, usar_sp: bool, uf: str):
     lics = store.load_licencas_federais()
     jurs = store.load_unit_jurisdicoes(uf)
     vocab = store.load_unit_vocabulario(uf)
-    return cfg_raw, fluxos, cat_nac, lics, jurs, vocab
+    prods_cat = store.load_unit_produtos_catalogo(uf)
+    return cfg_raw, fluxos, cat_nac, lics, jurs, vocab, prods_cat
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -250,7 +251,7 @@ else:
     perfil_usuario = perfil_real
     uf_ativa = uf_real
 
-cfg_raw, fluxos_cfg, cat_nac, lics_nac, jurs_json, vocab_json = _cached_camada_config(
+cfg_raw, fluxos_cfg, cat_nac, lics_nac, jurs_json, vocab_json, prods_cat_json = _cached_camada_config(
     creds.get("url_arquivos", ""), creds.get("webhook_key", ""), usar_sp_arq, uf_ativa
 )
 unit_cfg = build_unit_config(uf_ativa, cfg_raw)
@@ -430,46 +431,180 @@ with tab1:
 
     st.markdown("---")
     onu_table = load_onu_table()
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        produto_nome = st.text_input("Produto / Substância", value=parsed.get("produto_raw", ""))
-        prod_db = lookup_produto(produto_nome) if produto_nome else None
-        nro_onu = st.text_input("Nº ONU (4 dígitos — Terrestre)", value=parsed.get("nro_onu", ""))
-        if nro_onu.strip() in onu_table:
-            o = onu_table[nro_onu.strip()]
-            st.caption(f"ONU {nro_onu}: {o['nome_produto']} | Classe {o['classe_onu']} | GHS {o['frases_ghs'] or '-'}")
+    # Mapa de busca rápida no catálogo de produtos (produtos_catalogo.json da UF)
+    prods_cat_map = {
+        str(p.get("nome_comercial") or "").strip().lower(): p
+        for p in (prods_cat_json or [])
+        if str(p.get("nome_comercial") or "").strip()
+    }
+    nomes_prods_cat = sorted([str(p.get("nome_comercial") or "").strip() for p in (prods_cat_json or []) if str(p.get("nome_comercial") or "").strip()])
+
+    # Cabeçalho da seção de múltiplos produtos + Cadastro Rápido na própria Triagem
+    cp_lbl, cp_pop = st.columns([3, 1.5])
+    cp_lbl.markdown("#### Produtos Envolvidos *(suporta 1 ou mais produtos no mesmo acidente)*")
+    with cp_pop.popover("➕ Cadastrar Novo Produto", use_container_width=True):
+        st.caption(f"Salva direto em `unidades/{uf_ativa}/produtos_catalogo.json` sem perder sua triagem.")
+        qp_nome = st.text_input("Nome Comercial:", key="qp_nome")
+        qp_amb = st.selectbox("Âmbito:", ["Offshore / Geral", "Terrestre", "Ambos"], key="qp_amb")
+        qp_ole = st.selectbox("Oleoso / Não Oleoso:", ["Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"], key="qp_ole")
+        qp_status = st.selectbox("Status Lei 9.966:", ["Provisória", "Definitiva", "Pendente / N/A"], key="qp_status")
+        qp_cls_def = st.selectbox("Classe 9.966 (Definitiva):", ["", "A", "B", "C", "D", "OS"], key="qp_cls_def")
+        qp_noc = st.selectbox(
+            "Nocividade (Forma Pura / Provisória):",
+            [
+                "Nociva - Não Bioacumulativa", "Nociva - Bioacumulativa",
+                "Não Nociva - Não Bioacumulativa", "Não Nociva - Bioacumulativa",
+                "A", "B", "C", "D", "OS", "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
+            ],
+            key="qp_noc",
+        )
+        qp_onu = st.text_input("Nº ONU (Terrestre, opcional):", key="qp_onu")
+        qp_fispq = st.text_input("FISPQ / FDS (nº SEI, opcional):", key="qp_fispq")
+        qp_obs = st.text_input("Observação / Parecer:", key="qp_obs")
+        if st.button("💾 Salvar Produto no Catálogo", type="primary", use_container_width=True, key="btn_qp_save"):
+            if not qp_nome.strip():
+                st.warning("Informe o Nome Comercial.")
+            elif any(str(x.get("nome_comercial") or "").strip().lower() == qp_nome.strip().lower() for x in (prods_cat_json or [])):
+                st.warning("Já existe um produto com esse nome no catálogo.")
+            else:
+                novo_p = {
+                    "nome_comercial": qp_nome.strip(),
+                    "ambito": qp_amb,
+                    "oleoso": qp_ole,
+                    "classe_9966": qp_cls_def if qp_status == "Definitiva" else "",
+                    "status_9966": qp_status,
+                    "nocividade_pura": (qp_cls_def if (qp_status == "Definitiva" and qp_cls_def) else qp_noc),
+                    "nocividade_diluida": "",
+                    "fispq_sei": qp_fispq.strip(),
+                    "data_revisao": "",
+                    "laudo_sei": "",
+                    "data_laudo": "",
+                    "nro_onu": qp_onu.strip(),
+                    "classe_onu": "",
+                    "frases_ghs": "",
+                    "observacao": qp_obs.strip(),
+                }
+                lista_nova = list(prods_cat_json or []) + [novo_p]
+                ok_qp, msg_qp = lib_store.save_unit_produtos_catalogo(uf_ativa, lista_nova, email_logado)
+                if ok_qp:
+                    _cached_camada_config.clear()
+                    st.session_state["_sigeac_toast"] = f"Produto '{qp_nome.strip()}' cadastrado!"
+                    st.rerun()
+                else:
+                    st.error(msg_qp)
+
+    # Inicializa tabela dinâmica de produtos (suporta 1..N produtos)
+    parsed_key_p = f"{uploaded.name if uploaded else ''}|{parsed.get('produto_raw','')}|{parsed.get('nro_onu','')}|{parsed.get('quantidade','')}"
+    if st.session_state.get("_t1_prod_seed") != parsed_key_p:
+        p_raw_init = str(parsed.get("produto_raw") or "").strip()
+        p_hit_init = prods_cat_map.get(p_raw_init.lower(), {})
+        onu_init = str(parsed.get("nro_onu") or p_hit_init.get("nro_onu") or "").strip()
+        o_hit = onu_table.get(onu_init, {})
+        st.session_state["_t1_prods_df"] = pd.DataFrame([{
+            "produto": p_raw_init,
+            "quantidade": float(parsed.get("quantidade") or 0.0),
+            "unidade": parsed.get("unidade", "m3") if parsed.get("unidade") in ["m3", "t", "unidade"] else "m3",
+            "nro_onu": onu_init,
+            "classe_onu": str(o_hit.get("classe_onu") or p_hit_init.get("classe_onu") or ""),
+            "frases_ghs": str(o_hit.get("frases_ghs") or p_hit_init.get("frases_ghs") or ""),
+            "classe_9966": str(p_hit_init.get("classe_9966") or p_hit_init.get("nocividade_pura") or "Sem Informação"),
+        }])
+        st.session_state["_t1_prod_seed"] = parsed_key_p
+
+    st.caption("Use **➕** na última linha para adicionar outro produto liberado no mesmo acidente. O motor de risco seleciona automaticamente o **pior caso**.")
+    df_prods_ed = st.data_editor(
+        st.session_state["_t1_prods_df"],
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        key="editor_prods_t1",
+        column_config={
+            "produto": st.column_config.TextColumn("Produto / Substância", width="large"),
+            "quantidade": st.column_config.NumberColumn("Qtd.", min_value=0.0, format="%.4f", width="small"),
+            "unidade": st.column_config.SelectboxColumn("Unid.", options=["m3", "t", "unidade"], default="m3", width="small"),
+            "nro_onu": st.column_config.TextColumn("Nº ONU", width="small"),
+            "classe_onu": st.column_config.TextColumn("Classe ONU", width="small"),
+            "frases_ghs": st.column_config.TextColumn("Frases GHS", width="medium"),
+            "classe_9966": st.column_config.SelectboxColumn(
+                "Classe 9.966 / Provisória",
+                options=[
+                    "A", "B", "C", "D", "OS",
+                    "Nociva - Bioacumulativa", "Nociva - Não Bioacumulativa",
+                    "Não Nociva - Bioacumulativa", "Não Nociva - Não Bioacumulativa",
+                    "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
+                ],
+                default="Sem Informação",
+                width="medium",
+            ),
+        },
+    )
+
+    # Enriquece automaticamente linhas cujo produto ou ONU existam nos catálogos
+    lista_prods_triagem = []
+    for _, rp in df_prods_ed.iterrows():
+        nm = str(rp.get("produto") or "").strip()
+        on = str(rp.get("nro_onu") or "").strip()
+        cat_hit = prods_cat_map.get(nm.lower(), {})
+        onu_hit = onu_table.get(on, {})
+        c9966_v = str(rp.get("classe_9966") or "").strip()
+        if (not c9966_v or c9966_v == "Sem Informação") and cat_hit:
+            c9966_v = str(cat_hit.get("classe_9966") or cat_hit.get("nocividade_pura") or "Sem Informação")
+        lista_prods_triagem.append({
+            "produto": nm,
+            "quantidade": float(pd.to_numeric(rp.get("quantidade"), errors="coerce") or 0.0),
+            "unidade": str(rp.get("unidade") or "m3").strip(),
+            "nro_onu": on or str(cat_hit.get("nro_onu") or ""),
+            "classe_onu": str(rp.get("classe_onu") or onu_hit.get("classe_onu") or cat_hit.get("classe_onu") or ""),
+            "frases_ghs": str(rp.get("frases_ghs") or onu_hit.get("frases_ghs") or cat_hit.get("frases_ghs") or ""),
+            "classe_9966": c9966_v or "Sem Informação",
+            "status_9966": str(cat_hit.get("status_9966") or ""),
+        })
+
+    # Campos complementares de ambiente e agravantes
+    c2, c3, c4 = st.columns(3)
     with c2:
-        quantidade = st.number_input("Quantidade Declarada", value=float(parsed.get("quantidade") or 0.0), min_value=0.0, format="%.4f")
-        unidade = st.selectbox("Unidade", ["m3", "t", "unidade"], index=["m3", "t", "unidade"].index(parsed.get("unidade", "m3")) if parsed.get("unidade") in ["m3", "t", "unidade"] else 0)
         amb_base = vocab_json.get("ambientes") or ["Solo", "Rio/córrego", "Mar", "Nenhum", "Atmosfera", "Lago", "Praia", "Fauna", "Flora", "Unidade de Conservação Federal", "Unidade de Conservação Estadual/Municipal", "Outro(s)"]
         amb_def = parsed.get("ambiente_sensivel", "Solo")
         ambiente_sensivel = st.selectbox("Ambiente Sensível Afetado", amb_base, index=amb_base.index(amb_def) if amb_def in amb_base else 0)
-    with c3:
         if origem in ORIGENS_MARINHAS:
-            classe_opts = ["A", "B", "C", "D", "OS", "Nociva - Bioacumulativa", "Nociva - Não Bioacumulativa", "Sem Informação"]
-            noc_def = prod_db.get("nocividade_pura") if prod_db else "Sem Informação"
-            classe_9966 = st.selectbox("Classe Lei 9.966/2000", classe_opts, index=classe_opts.index(noc_def) if noc_def in classe_opts else 7)
             prof_opts = vocab_json.get("faixas_profundidade") or ["0-500", "501 - 1000", "1001 - 1500", "1501 - 2000", "2001 - 2500", "Sem Informação"]
             profundidade = st.selectbox("Profundidade (m)", prof_opts)
             dist_costa_km = st.number_input("Distância da Costa (km)", value=100.0, min_value=0.0)
-            geo_nivel, contido_impermeavel, cetesb_atuou, classe_onu, frases_ghs = 1, False, False, "", ""
+            geo_nivel, contido_impermeavel, cetesb_atuou = 1, False, False
         else:
-            classe_9966, profundidade, dist_costa_km = "", "0-500", None
-            classe_onu = st.text_input("Classe ONU (opcional)", value=(onu_table[nro_onu.strip()]["classe_onu"] if nro_onu.strip() in onu_table else ""))
-            frases_ghs = st.text_input("Frases GHS (ex.: H400, H410)", value=(onu_table[nro_onu.strip()]["frases_ghs"] if nro_onu.strip() in onu_table else ""))
+            profundidade, dist_costa_km = "0-500", None
             geo_nivel = st.select_slider("Sensibilidade Geo (ViaPrev — 0 a 4)", options=[0, 1, 2, 3, 4], value=1)
             contido_impermeavel = st.checkbox("Contido em asfalto/canaleta impermeável", value=(ambiente_sensivel == "Nenhum"))
             cetesb_atuou = st.checkbox(f"{unit_cfg.get('oema_sigla', 'OEMA')} atuou no local (Redutor -1 pt em Rodovias)", value=False)
-    with c4:
+    with c3:
         explosao_incendio = st.checkbox("Explosão / Incêndio", value=bool(parsed.get("sinal_explosao_incendio")))
         sinal_vandalismo = st.checkbox("Causa: Vandalismo / Furto", value=bool(parsed.get("sinal_vandalismo")))
         sinal_exsudacao = st.checkbox("Sinal de Exsudação em Poço", value=bool(parsed.get("sinal_exsudacao")))
         sinal_mancha_orfa = st.checkbox("Mancha Órfã / Feição Suspeita", value=bool(parsed.get("sinal_mancha_orfa")))
         sinal_fauna_oleada = st.checkbox("Fauna Oleada (Simba)", value=bool(parsed.get("sinal_fauna_oleada")))
+    with c4:
         reincidencia_5km = st.checkbox("Reincidência (< 5 km / 24m)", value=False)
         atraso_24h = st.checkbox("Atraso > 24h na comunicação", value=False)
         omissao_recusa = st.checkbox("Omissão / Recusa de contenção", value=False)
         obito_evac = st.checkbox("Óbito / Evacuação / Abastecimento", value=False)
+
+    # Resumo de produtos múltiplos para observacoes (zero alteração de schema no SharePoint)
+    prods_validos = [p for p in lista_prods_triagem if p.get("produto")]
+    obs_multi_prod = ""
+    if len(prods_validos) > 1:
+        obs_multi_prod = "Produtos envolvidos: " + " | ".join(
+            f"{p['produto']} ({p['quantidade']} {p['unidade']}, {p['classe_9966']})"
+            for p in prods_validos
+        )
+
+    p_first = prods_validos[0] if prods_validos else (lista_prods_triagem[0] if lista_prods_triagem else {})
+    produto_nome = str(p_first.get("produto") or "")
+    nro_onu = str(p_first.get("nro_onu") or "")
+    classe_onu = str(p_first.get("classe_onu") or "")
+    frases_ghs = str(p_first.get("frases_ghs") or "")
+    classe_9966 = str(p_first.get("classe_9966") or "Sem Informação")
+    quantidade = float(p_first.get("quantidade") or 0.0)
+    unidade = str(p_first.get("unidade") or "m3")
 
     inc_payload = {
         "uf_unidade": uf_ativa,
@@ -513,12 +648,22 @@ with tab1:
         "sinal_fauna_oleada": sinal_fauna_oleada,
         "sinal_agua_oleosa": bool(parsed.get("sinal_agua_oleosa")),
         "data_incidente": data_incidente,
+        "observacoes": obs_multi_prod,
         "emails_empresa": (emp_db["emails"] if emp_db and emp_db.get("emails") else "; ".join(parsed.get("emails_encontrados", []))),
         "nro_lo": (emp_db.get("nro_lo", "") if emp_db else ""),
         "cond_relatorio_lo": (emp_db.get("cond_relatorio", "") if emp_db else ""),
     }
 
-    risk_res = evaluate_risk(inc_payload)
+    risk_res, pior_prod = evaluate_risk_multi(inc_payload, prods_validos or lista_prods_triagem)
+    if pior_prod and pior_prod.get("produto"):
+        inc_payload["produto_harmonizado"] = str(pior_prod["produto"])
+        inc_payload["residuo_potencial"] = str(pior_prod["produto"])
+        inc_payload["nro_onu"] = str(pior_prod.get("nro_onu") or "")
+        inc_payload["classe_onu"] = str(pior_prod.get("classe_onu") or "")
+        inc_payload["frases_ghs"] = str(pior_prod.get("frases_ghs") or "")
+        inc_payload["classe_perigo_9966"] = str(pior_prod.get("classe_9966") or "")
+        inc_payload["quantidade"] = float(pior_prod.get("quantidade") or 0.0)
+        inc_payload["unidade"] = str(pior_prod.get("unidade") or "m3")
     fluxo_res = route_incident(inc_payload, risk_res, unit_cfg=unit_cfg, fluxos_cfg=fluxos_cfg)
     if fluxo_res.get("processo_consolidado"):
         inc_payload["processo_tramitacao_sei"] = fluxo_res["processo_consolidado"]
@@ -1249,12 +1394,13 @@ with tab6:
         st.session_state["_sigeac_toast"] = f"{n} registros fictícios adicionados!"
         st.rerun()
 
-    t_b1, t_b2, t_b3, t_b4, t_b5 = st.tabs([
+    t_b1, t_b_pc, t_b2, t_b3, t_b4, t_b5 = st.tabs([
         "Índice da Biblioteca Nacional",
+        f"Produtos {uf_ativa} (Cadastrar/Editar)",
         "Licenças Federais (Editar)",
         f"Vocabulário {uf_ativa} (Editar)",
         f"Jurisdições ({uf_ativa})",
-        "Produtos ONU/GHS/Lei 9.966 (Editar)",
+        "ONU / GHS (GitHub)",
     ])
 
     with t_b1:
@@ -1264,6 +1410,112 @@ with tab6:
         st.dataframe(pd.DataFrame(cat_nac.get("blocos_bacia") or []), use_container_width=True, hide_index=True)
         st.markdown("**Templates Federais (E-mail e SEI):**")
         st.dataframe(pd.DataFrame((cat_nac.get("templates_email") or []) + (cat_nac.get("templates_sei") or [])), use_container_width=True, hide_index=True)
+
+
+    with t_b_pc:
+        st.caption(f"Catálogo ativo de **`unidades/{uf_ativa}/produtos_catalogo.json`** ({len(prods_cat_json or [])} produtos) — substitui a antiga aba *Prods. Nomes Com.* do Excel.")
+        pc_f1, pc_f2 = st.columns([2, 1])
+        pc_busca = pc_f1.text_input("🔎 Buscar produto:", placeholder="Ex.: Diesel, Erifon, Ácido...", key="pc_busca")
+        pc_st_flt = pc_f2.selectbox("Filtrar Status Lei 9.966:", ["Todos", "Definitiva", "Provisória", "Pendente / N/A"], key="pc_st_flt")
+
+        df_pc = pd.DataFrame(prods_cat_json) if prods_cat_json else pd.DataFrame(columns=[
+            "nome_comercial", "ambito", "oleoso", "classe_9966", "status_9966",
+            "nocividade_pura", "nocividade_diluida", "fispq_sei", "data_revisao",
+            "laudo_sei", "data_laudo", "nro_onu", "classe_onu", "frases_ghs", "observacao",
+        ])
+        if not df_pc.empty:
+            df_pc["_orig_idx"] = df_pc.index
+            if pc_busca.strip():
+                q_pc = pc_busca.strip().lower()
+                df_pc = df_pc[df_pc["nome_comercial"].fillna("").astype(str).str.lower().str.contains(q_pc, regex=False)]
+            if pc_st_flt != "Todos":
+                df_pc = df_pc[df_pc["status_9966"].fillna("").astype(str) == pc_st_flt]
+
+        cols_pc_show = [c for c in ["nome_comercial", "status_9966", "classe_9966", "nocividade_pura", "oleoso", "nro_onu", "fispq_sei", "laudo_sei", "observacao"] if c in df_pc.columns]
+        ev_pc = st.dataframe(df_pc[cols_pc_show].reset_index(drop=True), use_container_width=True, hide_index=True, height=280, on_select="rerun", selection_mode="single-row", key="tbl_pc_edit")
+
+        pc_col_ed, pc_col_new = st.columns(2)
+        with pc_col_ed:
+            if ev_pc and getattr(ev_pc, "selection", None) and ev_pc.selection.rows and not df_pc.empty:
+                sel_pos = ev_pc.selection.rows[0]
+                orig_i = int(df_pc.iloc[sel_pos]["_orig_idx"])
+                p_cur = dict(prods_cat_json[orig_i])
+                with st.form(f"form_pc_ed_{orig_i}", border=True):
+                    st.markdown(f"**Editando:** {p_cur.get('nome_comercial','')}")
+                    ep_nome = st.text_input("Nome Comercial:", value=str(p_cur.get("nome_comercial") or ""))
+                    ep_amb = st.selectbox("Âmbito:", ["Offshore / Geral", "Terrestre", "Ambos"], index=["Offshore / Geral", "Terrestre", "Ambos"].index(p_cur.get("ambito", "Offshore / Geral")) if p_cur.get("ambito") in ["Offshore / Geral", "Terrestre", "Ambos"] else 0)
+                    ep_ole = st.selectbox("Oleoso / Não Oleoso:", ["", "Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"], index=["", "Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"].index(p_cur.get("oleoso", "")) if p_cur.get("oleoso", "") in ["", "Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"] else 0)
+                    ep_st = st.selectbox("Status Lei 9.966:", ["Definitiva", "Provisória", "Pendente / N/A"], index=["Definitiva", "Provisória", "Pendente / N/A"].index(p_cur.get("status_9966", "Provisória")) if p_cur.get("status_9966") in ["Definitiva", "Provisória", "Pendente / N/A"] else 1)
+                    ep_cls = st.selectbox("Classe 9.966 (Definitiva):", ["", "A", "B", "C", "D", "OS"], index=["", "A", "B", "C", "D", "OS"].index(p_cur.get("classe_9966", "")) if p_cur.get("classe_9966", "") in ["", "A", "B", "C", "D", "OS"] else 0)
+                    ep_noc = st.text_input("Nocividade (Forma Pura):", value=str(p_cur.get("nocividade_pura") or ""))
+                    ep_onu = st.text_input("Nº ONU (Terrestre):", value=str(p_cur.get("nro_onu") or ""))
+                    ep_ghs = st.text_input("Frases GHS:", value=str(p_cur.get("frases_ghs") or ""))
+                    ep_fispq = st.text_input("FISPQ / FDS (SEI):", value=str(p_cur.get("fispq_sei") or ""))
+                    ep_laudo = st.text_input("Laudo / Parecer (SEI):", value=str(p_cur.get("laudo_sei") or ""))
+                    ep_obs = st.text_area("Observação:", value=str(p_cur.get("observacao") or ""), height=65)
+                    if st.form_submit_button("💾 Salvar Alteração", type="primary", disabled=not perms["concluir_arquivar"]):
+                        lista_upd = [dict(x) for x in prods_cat_json]
+                        lista_upd[orig_i].update({
+                            "nome_comercial": ep_nome.strip(), "ambito": ep_amb, "oleoso": ep_ole,
+                            "status_9966": ep_st, "classe_9966": (ep_cls if ep_st == "Definitiva" else ""),
+                            "nocividade_pura": ep_noc.strip(), "nro_onu": ep_onu.strip(),
+                            "frases_ghs": ep_ghs.strip(), "fispq_sei": ep_fispq.strip(),
+                            "laudo_sei": ep_laudo.strip(), "observacao": ep_obs.strip(),
+                        })
+                        ok_pu, msg_pu = lib_store.save_unit_produtos_catalogo(uf_ativa, lista_upd, email_logado)
+                        if ok_pu:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = f"Produto '{ep_nome.strip()}' atualizado!"
+                            st.rerun()
+                        else:
+                            st.error(msg_pu)
+            else:
+                st.info("Clique em qualquer produto na tabela acima para editar.")
+
+        with pc_col_new:
+            with st.form("form_pc_new", border=True):
+                st.markdown("**➕ Cadastrar Novo Produto**")
+                np_nome = st.text_input("Nome Comercial:*")
+                np_amb = st.selectbox("Âmbito:", ["Offshore / Geral", "Terrestre", "Ambos"], key="np_amb")
+                np_ole = st.selectbox("Oleoso / Não Oleoso:", ["Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"], key="np_ole")
+                np_st = st.selectbox("Status Lei 9.966:", ["Provisória", "Definitiva", "Pendente / N/A"], key="np_st")
+                np_cls = st.selectbox("Classe 9.966 (se Definitiva):", ["", "A", "B", "C", "D", "OS"], key="np_cls")
+                np_noc = st.selectbox(
+                    "Nocividade (Forma Pura / Provisória):",
+                    [
+                        "Nociva - Não Bioacumulativa", "Nociva - Bioacumulativa",
+                        "Não Nociva - Não Bioacumulativa", "Não Nociva - Bioacumulativa",
+                        "A", "B", "C", "D", "OS", "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
+                    ],
+                    key="np_noc",
+                )
+                np_onu = st.text_input("Nº ONU (Terrestre, opcional):", key="np_onu")
+                np_ghs = st.text_input("Frases GHS (opcional):", key="np_ghs")
+                np_fispq = st.text_input("FISPQ / FDS (SEI, opcional):", key="np_fispq")
+                np_obs = st.text_area("Observação / Parecer:", height=65, key="np_obs")
+                if st.form_submit_button("➕ Adicionar ao Catálogo", type="primary", disabled=not perms["concluir_arquivar"]):
+                    if not np_nome.strip():
+                        st.warning("Informe o Nome Comercial.")
+                    elif any(str(x.get("nome_comercial") or "").strip().lower() == np_nome.strip().lower() for x in (prods_cat_json or [])):
+                        st.warning("Produto já cadastrado.")
+                    else:
+                        novo_item = {
+                            "nome_comercial": np_nome.strip(), "ambito": np_amb, "oleoso": np_ole,
+                            "classe_9966": (np_cls if np_st == "Definitiva" else ""),
+                            "status_9966": np_st,
+                            "nocividade_pura": (np_cls if (np_st == "Definitiva" and np_cls) else np_noc),
+                            "nocividade_diluida": "", "fispq_sei": np_fispq.strip(),
+                            "data_revisao": "", "laudo_sei": "", "data_laudo": "",
+                            "nro_onu": np_onu.strip(), "classe_onu": "", "frases_ghs": np_ghs.strip(),
+                            "observacao": np_obs.strip(),
+                        }
+                        ok_pn, msg_pn = lib_store.save_unit_produtos_catalogo(uf_ativa, list(prods_cat_json or []) + [novo_item], email_logado)
+                        if ok_pn:
+                            _cached_camada_config.clear()
+                            st.session_state["_sigeac_toast"] = f"Produto '{np_nome.strip()}' adicionado!"
+                            st.rerun()
+                        else:
+                            st.error(msg_pn)
 
     with t_b2:
         st.caption("Clique em qualquer linha da tabela para editar a licença/condicionante correspondente.")

@@ -2,7 +2,7 @@
 
 APP_NAME = "SIGEAC Tramitação"
 APP_SUBTITLE = "Sistema Integrado de Gestão de Emergências Ambientais e Climáticas"
-APP_VERSION = "v1.4"
+APP_VERSION = "v1.5"
 
 LISTA_UFS = [
     "AC", "AL", "AM", "AP", "BA", "CE", "DF", "ES", "GO", "MA", "MG", "MS", "MT",

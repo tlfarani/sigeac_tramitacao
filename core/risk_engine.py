@@ -2,7 +2,7 @@
 
 import csv
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from core.config import ORIGENS_MARINHAS
 
 ONU_CSV_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "onu_ghs.csv")
@@ -282,3 +282,61 @@ def evaluate_risk(params: Dict[str, Any]) -> Dict[str, Any]:
         obito_evacuacao_abastecimento=bool(params.get("obito_evacuacao_abastecimento")),
         cetesb_atuou=bool(params.get("cetesb_atuou")),
     )
+
+
+def evaluate_risk_multi(base_params: Dict[str, Any], produtos: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Avalia o risco de cada produto envolvido no mesmo acidente e retorna:
+      (resultado_pior_caso, produto_pior_caso)
+    Critério: maior (prioridade == 'Prioritário', len(gatilhos) > 0, score).
+    """
+    if not produtos:
+        return evaluate_risk(base_params), {}
+
+    melhor_res: Optional[Dict[str, Any]] = None
+    melhor_prod: Dict[str, Any] = {}
+    melhor_chave = (-1, -1, -999.0)
+    resumo_itens: List[str] = []
+
+    for idx, prod in enumerate(produtos, start=1):
+        nome_p = str(prod.get("produto") or "").strip()
+        if not nome_p and len(produtos) > 1:
+            continue
+        p_eval = dict(base_params)
+        p_eval["produto_harmonizado"] = nome_p
+        p_eval["residuo_potencial"] = nome_p
+        p_eval["nro_onu"] = str(prod.get("nro_onu") or "").strip()
+        p_eval["classe_onu"] = str(prod.get("classe_onu") or "").strip()
+        p_eval["frases_ghs"] = str(prod.get("frases_ghs") or "").strip()
+        p_eval["classe_perigo_9966"] = str(prod.get("classe_9966") or prod.get("nocividade_pura") or "Sem Informação").strip()
+        try:
+            p_eval["quantidade"] = float(prod.get("quantidade") or 0.0)
+        except Exception:
+            p_eval["quantidade"] = 0.0
+        p_eval["unidade"] = str(prod.get("unidade") or "m3").strip()
+
+        res = evaluate_risk(p_eval)
+        eh_prio = 1 if res.get("prioridade") == "Prioritário" else 0
+        tem_gat = 1 if res.get("gatilhos") else 0
+        score = float(res.get("score") or 0.0)
+        chave = (eh_prio, tem_gat, score)
+        resumo_itens.append(
+            f"Produto {idx} ({nome_p or 'Não informado'} — {p_eval['quantidade']} {p_eval['unidade']}): "
+            f"{res['nivel_risco']} (Score {score})"
+        )
+        if chave > melhor_chave:
+            melhor_chave = chave
+            melhor_res = res
+            melhor_prod = dict(prod)
+
+    if melhor_res is None:
+        return evaluate_risk(base_params), produtos[0]
+
+    if len(resumo_itens) > 1:
+        melhor_res = dict(melhor_res)
+        melhor_res["justificativas"] = [
+            f"Pior caso entre {len(resumo_itens)} produtos: **{melhor_prod.get('produto') or 'Produto'}**",
+            *resumo_itens,
+            *(melhor_res.get("justificativas") or []),
+        ]
+    return melhor_res, melhor_prod
