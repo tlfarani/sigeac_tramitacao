@@ -382,3 +382,218 @@ def analisar_ponto_terrestre(
         res["justificativas"].append("Nenhuma interferência socioambiental direta mapeada (fora de UC/TI/Risco e > 500 m de drenagem) → Nível 0.")
     res["resumo"] = " · ".join(res["justificativas"][:3])
     return res
+
+
+def recalcular_risco_terrestre_lote(
+    df_incidentes: Any,
+    uf_padrao: str = "SP",
+    local_data_dir: str = "",
+    github_base_url: str = "",
+    github_token: str = "",
+    cache_dir: str = CACHE_DIR_DEFAULT,
+) -> Tuple[Any, Dict[str, Any]]:
+    """
+    Recalcula retroativamente a sensibilidade Geo (0-4) via camadas ViaPrev e o risco terrestre
+    para todos os incidentes terrestres com (lat_dec, lon_dec) válidos na base.
+    Carrega cada camada Parquet UMA única vez e usa índice espacial (sindex) para alta velocidade.
+    """
+    import pandas as pd
+    from core.config import ORIGENS_MARINHAS
+    from core.risk_engine import evaluate_risk
+
+    stats: Dict[str, Any] = {
+        "ok": False, "total_base": 0, "elegiveis_terrestres": 0,
+        "alterados": 0, "subiram_prioritario": 0, "telemetria": [], "erro": "",
+    }
+    cols_out = [
+        "id_incidente", "processo_tramitacao_sei", "origem", "empresa", "municipio",
+        "geo_nivel_viaprev", "resumo_viaprev",
+        "score_antes", "score_depois", "nivel_antes", "nivel_depois",
+        "prioridade_antes", "prioridade_depois", "mudou",
+    ]
+    if df_incidentes is None or df_incidentes.empty:
+        stats["erro"] = "Base de incidentes vazia."
+        return pd.DataFrame(columns=cols_out), stats
+
+    stats["total_base"] = int(len(df_incidentes))
+    if not viaprev_fonte_configurada(local_data_dir, github_base_url):
+        stats["erro"] = "Configure [viaprev].GITHUB_BASE_URL em st.secrets ou VIAPREV_DATA_DIR."
+        return pd.DataFrame(columns=cols_out), stats
+
+    try:
+        import geopandas as gpd
+        from shapely.geometry import Point
+    except Exception as exc:
+        stats["erro"] = f"Bibliotecas GIS indisponíveis: {exc}"
+        return pd.DataFrame(columns=cols_out), stats
+
+    df = df_incidentes.copy()
+    lat_num = pd.to_numeric(df.get("lat_dec"), errors="coerce")
+    lon_num = pd.to_numeric(df.get("lon_dec"), errors="coerce")
+    orig_s = df.get("origem", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+    mask_eleg = (
+        (~orig_s.isin(ORIGENS_MARINHAS))
+        & lat_num.between(-36.0, 6.0)
+        & lon_num.between(-75.0, -28.0)
+    )
+    df_elig = df[mask_eleg].copy()
+    stats["elegiveis_terrestres"] = int(len(df_elig))
+    if df_elig.empty:
+        stats["ok"] = True
+        return pd.DataFrame(columns=cols_out), stats
+
+    # Carrega camadas nacionais uma única vez em EPSG:5880
+    def _load_m(rel_p: str, label: str):
+        p_f, src = resolver_camada_parquet(
+            rel_p, local_data_dir=local_data_dir,
+            github_base_url=github_base_url, github_token=github_token, cache_dir=cache_dir,
+        )
+        if not p_f:
+            stats["telemetria"].append({"camada": label, "fonte": src, "registros": 0})
+            return None
+        try:
+            g = gpd.read_parquet(p_f)
+            g = g.to_crs(epsg=4326) if g.crs is not None else g.set_crs(epsg=4326)
+            g_m = g.to_crs(epsg=5880)
+            stats["telemetria"].append({"camada": label, "fonte": src, "registros": int(len(g_m))})
+            return g_m
+        except Exception as exc_l:
+            stats["telemetria"].append({"camada": label, "fonte": f"erro: {exc_l}", "registros": 0})
+            return None
+
+    gdf_ti = _load_m("terras_indigenas.parquet", "Terras Indígenas")
+    gdf_uc = _load_m("unidades_conservacao.parquet", "Unidades de Conservação")
+    gdf_risco = _load_m("areas_risco.parquet", "Áreas de Risco (CPRM)")
+    gdf_patios = _load_m("patios_oficinas.parquet", "Pátios e Oficinas")
+
+    ufs_presentes = sorted(set(
+        df_elig.get("uf_unidade", pd.Series(uf_padrao, index=df_elig.index))
+        .fillna(uf_padrao).astype(str).str.strip().str.lower().replace("", uf_padrao.lower()).tolist()
+    ))
+    rios_por_uf: Dict[str, Any] = {}
+    for uf_l in ufs_presentes:
+        g_r = _load_m(f"rios/rios_{uf_l}.parquet", f"Hidrografia ANA ({uf_l.upper()})")
+        if g_r is not None:
+            rios_por_uf[uf_l] = g_r
+
+    if all(x is None for x in (gdf_ti, gdf_uc, gdf_risco, gdf_patios)) and not rios_por_uf:
+        stats["erro"] = "Nenhuma camada GeoParquet do ViaPrev pôde ser carregada."
+        return pd.DataFrame(columns=cols_out), stats
+
+    # Projeta todos os pontos terrestres de uma vez para EPSG:5880
+    pts_wgs = [Point(float(lon_num.loc[i]), float(lat_num.loc[i])) for i in df_elig.index]
+    pts_m_series = gpd.GeoSeries(pts_wgs, index=df_elig.index, crs="EPSG:4326").to_crs(epsg=5880)
+
+    col_ti = ("nome_ti" if (gdf_ti is not None and "nome_ti" in gdf_ti.columns) else (gdf_ti.columns[0] if gdf_ti is not None else ""))
+    col_uc = ("nome_uc" if (gdf_uc is not None and "nome_uc" in gdf_uc.columns) else (gdf_uc.columns[0] if gdf_uc is not None else ""))
+    col_uc_grp = next((c for c in ("grupo", "categoria", "tipo_uc", "categoria_") if (gdf_uc is not None and c in gdf_uc.columns)), None)
+    col_risco = ("classe_risco" if (gdf_risco is not None and "classe_risco" in gdf_risco.columns) else (gdf_risco.columns[0] if gdf_risco is not None else ""))
+
+    rows_preview: List[Dict[str, Any]] = []
+    for idx_row, row in df_elig.iterrows():
+        pt_m = pts_m_series.loc[idx_row]
+        uf_l = str(row.get("uf_unidade") or uf_padrao).strip().lower() or uf_padrao.lower()
+        nivel = 0
+        justs: List[str] = []
+
+        # TI (até 500 m)
+        if gdf_ti is not None and not gdf_ti.empty:
+            cand = gdf_ti.iloc[gdf_ti.sindex.query(pt_m.buffer(500.0), predicate="intersects")]
+            if not cand.empty:
+                d_ti = cand.geometry.distance(pt_m)
+                if (d_ti <= 200.0).any():
+                    nm = str(cand.loc[d_ti.idxmin(), col_ti]).strip()
+                    nivel = max(nivel, 4)
+                    justs.append(f"TI <=200m ({nm})")
+                elif (d_ti <= 500.0).any():
+                    nm = str(cand.loc[d_ti.idxmin(), col_ti]).strip()
+                    nivel = max(nivel, 3)
+                    justs.append(f"TI <=500m ({nm})")
+
+        # UC (até 3000 m)
+        if gdf_uc is not None and not gdf_uc.empty:
+            cand = gdf_uc.iloc[gdf_uc.sindex.query(pt_m.buffer(3000.0), predicate="intersects")]
+            if not cand.empty:
+                d_uc = cand.geometry.distance(pt_m)
+                for i_u, r_u in cand.iterrows():
+                    du = float(d_uc.loc[i_u])
+                    if du > 3000.0:
+                        continue
+                    nm_u = str(r_u.get(col_uc) or "UC").strip()
+                    grp_u = _classificar_grupo_uc(nm_u, str(r_u.get(col_uc_grp) or "") if col_uc_grp else "")
+                    if du <= 200.0:
+                        if grp_u == "PI":
+                            nivel = max(nivel, 4)
+                            justs.append(f"UC PI ({nm_u})")
+                        else:
+                            nivel = max(nivel, 2)
+                            justs.append(f"UC US ({nm_u})")
+                    elif grp_u == "PI" and du <= 3000.0:
+                        nivel = max(nivel, 3)
+                        justs.append(f"ZA UC PI ({nm_u}, {int(round(du))}m)")
+
+        # Rios (até 500 m)
+        g_rios = rios_por_uf.get(uf_l)
+        if g_rios is not None and not g_rios.empty:
+            cand = g_rios.iloc[g_rios.sindex.query(pt_m.buffer(500.0), predicate="intersects")]
+            if not cand.empty:
+                d_r = cand.geometry.distance(pt_m)
+                d_min = float(d_r.min())
+                if d_min <= 100.0:
+                    nivel = max(nivel, 3)
+                    justs.append(f"Rio {int(round(d_min))}m")
+                elif d_min <= 500.0:
+                    nivel = max(nivel, 2)
+                    justs.append(f"Rio {int(round(d_min))}m")
+
+        # Áreas de Risco (até 200 m)
+        if gdf_risco is not None and not gdf_risco.empty:
+            cand = gdf_risco.iloc[gdf_risco.sindex.query(pt_m.buffer(200.0), predicate="intersects")]
+            if not cand.empty:
+                cls_r = " ".join(cand[col_risco].dropna().astype(str).tolist()).upper()
+                if "MUITO ALTO" in cls_r:
+                    nivel = max(nivel, 3)
+                    justs.append("CPRM Muito Alto")
+                elif "ALTO" in cls_r:
+                    nivel = max(nivel, 2)
+                    justs.append("CPRM Alto")
+
+        # Recalcula risco terrestre completo com geo_nivel obtido
+        rec_eval = dict(row.to_dict())
+        rec_eval["geo_nivel"] = int(nivel)
+        rec_eval["contido_impermeavel"] = (str(row.get("ambiente_sensivel") or "").strip().lower() == "nenhum")
+        r_new = evaluate_risk(rec_eval)
+
+        sc_ant = pd.to_numeric(row.get("score_risco"), errors="coerce")
+        sc_ant_v = None if pd.isna(sc_ant) else round(float(sc_ant), 2)
+        sc_new_v = round(float(r_new["score"]), 2)
+        nv_ant = str(row.get("nivel_risco") or "").strip()
+        nv_new = str(r_new["nivel_risco"]).strip()
+        pr_ant = str(row.get("prioridade") or "").strip()
+        pr_new = str(r_new["prioridade"]).strip()
+        mudou = (sc_ant_v != sc_new_v) or (nv_ant != nv_new) or (pr_ant != pr_new)
+
+        if mudou:
+            stats["alterados"] += 1
+        if pr_ant != "Prioritário" and pr_new == "Prioritário":
+            stats["subiram_prioritario"] += 1
+
+        rows_preview.append({
+            "id_incidente": str(row.get("id_incidente") or ""),
+            "processo_tramitacao_sei": str(row.get("processo_tramitacao_sei") or ""),
+            "origem": str(row.get("origem") or ""),
+            "empresa": str(row.get("empresa") or ""),
+            "municipio": str(row.get("municipio") or ""),
+            "geo_nivel_viaprev": int(nivel),
+            "resumo_viaprev": "; ".join(justs[:4]) if justs else "Sem interferência direta (Nível 0)",
+            "score_antes": sc_ant_v,
+            "score_depois": sc_new_v,
+            "nivel_antes": nv_ant,
+            "nivel_depois": nv_new,
+            "prioridade_antes": pr_ant,
+            "prioridade_depois": pr_new,
+            "mudou": bool(mudou),
+        })
+
+    stats["ok"] = True
+    return pd.DataFrame(rows_preview, columns=cols_out), stats

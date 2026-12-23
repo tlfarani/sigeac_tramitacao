@@ -1,9 +1,10 @@
-"""SIGEAC Tramitação v1.7 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.8 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
 import os
 import re
+import time
 from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
@@ -59,7 +60,8 @@ from core.doc_generator import (
 )
 from core.geo_marinho import analisar_ponto_marinho
 from core.geo_offline import construir_mapa_incidentes_plotly
-from core.geo_terrestre import analisar_ponto_terrestre, viaprev_fonte_configurada
+from core.geo_terrestre import analisar_ponto_terrestre, recalcular_risco_terrestre_lote, viaprev_fonte_configurada
+from core.incremental_import import extrair_novos_registros_excel
 from core.library_store import SigeacLibraryStore
 from core.risk_engine import evaluate_risk, evaluate_risk_multi, load_onu_table
 from core.router import route_incident
@@ -1456,13 +1458,14 @@ with tab6:
         st.session_state["_sigeac_toast"] = f"{n} registros fictícios adicionados!"
         st.rerun()
 
-    t_b1, t_b_pc, t_b2, t_b3, t_b4, t_b5 = st.tabs([
+    t_b1, t_b_pc, t_b2, t_b3, t_b4, t_b5, t_b_adm = st.tabs([
         "Índice da Biblioteca Nacional",
         f"Produtos {uf_ativa} (Cadastrar/Editar)",
         "Licenças Federais (Editar)",
         f"Vocabulário {uf_ativa} (Editar)",
         f"Jurisdições ({uf_ativa})",
         "ONU / GHS (GitHub)",
+        "🛠️ Manutenção & Recálculo",
     ])
 
     with t_b1:
@@ -1724,3 +1727,149 @@ with tab6:
                             st.session_state["_sigeac_toast"] = msg_op
                             st.rerun()
                     st.download_button("⬇️ Baixar onu_ghs.csv atualizado (p/ GitHub)", data=df_onu_upd.to_csv(index=False).encode("utf-8"), file_name="onu_ghs.csv", mime="text/csv")
+
+    with t_b_adm:
+        st.subheader("🛠️ Manutenção da Base, Recálculo ViaPrev & Importação Incremental")
+        if not perms["concluir_arquivar"]:
+            st.info("🔒 Ferramentas restritas a **Editor Regional** e **Administrador**.")
+        else:
+            st.markdown("### 1. Recálculo Retroativo de Risco Terrestre (ViaPrev)")
+            st.caption(
+                "Cruza todos os incidentes terrestres com coordenadas válidas contra as camadas do ViaPrev "
+                "(Terras Indígenas, UCs, Hidrografia ANA por UF e Áreas de Risco CPRM) e gera uma prévia **Antes × Depois** antes de gravar."
+            )
+            if not vp_ativo:
+                st.warning("Configure `[viaprev].GITHUB_BASE_URL` nos *Secrets* (ou `VIAPREV_DATA_DIR` local) para habilitar o recálculo retroativo.")
+            else:
+                if st.button("🔍 Simular Recálculo ViaPrev na Base Terrestre", type="primary", key="btn_sim_vp_lote"):
+                    with st.spinner("Carregando camadas ViaPrev (1x) e avaliando todos os incidentes terrestres..."):
+                        df_prev_vp, st_vp = recalcular_risco_terrestre_lote(
+                            df_incidentes_vivo,
+                            uf_padrao=uf_ativa,
+                            github_base_url=viaprev_cfg["github_base_url"],
+                            github_token=viaprev_cfg["github_token"],
+                        )
+                    st.session_state["vp_lote_prev"] = df_prev_vp
+                    st.session_state["vp_lote_stats"] = st_vp
+
+                st_vp_mem = st.session_state.get("vp_lote_stats")
+                df_prev_mem = st.session_state.get("vp_lote_prev")
+                if st_vp_mem:
+                    if not st_vp_mem.get("ok"):
+                        st.error(st_vp_mem.get("erro", "Falha no recálculo."))
+                    else:
+                        v1, v2, v3, v4 = st.columns(4)
+                        v1.metric("Total na Base", st_vp_mem["total_base"])
+                        v2.metric("Terrestres c/ Coordenadas", st_vp_mem["elegiveis_terrestres"])
+                        v3.metric("Registros c/ Alteração", st_vp_mem["alterados"])
+                        v4.metric("Subiram p/ Prioritário", st_vp_mem["subiram_prioritario"])
+
+                        if df_prev_mem is not None and not df_prev_mem.empty:
+                            so_mud = st.checkbox("Mostrar apenas registros com alteração", value=True, key="chk_vp_mud")
+                            df_vp_show = df_prev_mem[df_prev_mem["mudou"]] if so_mud else df_prev_mem
+                            st.dataframe(df_vp_show, use_container_width=True, hide_index=True, height=280)
+
+                            df_to_apply = df_prev_mem[df_prev_mem["mudou"]].copy()
+                            if not df_to_apply.empty:
+                                anotar_obs = st.checkbox("Anotar resumo `[ViaPrev Geo X: ...]` nas Observações", value=True, key="chk_vp_obs")
+                                if st.button(f"☁️ Aplicar {len(df_to_apply)} Alteração(ões) na Base", type="primary", key="btn_apply_vp_lote"):
+                                    prog = st.progress(0.0, text="Atualizando registros...")
+                                    ok_cnt, err_list = 0, []
+                                    df_work = df_incidentes_vivo.copy()
+                                    for i_a, (_, r_ch) in enumerate(df_to_apply.iterrows(), start=1):
+                                        id_a = str(r_ch["id_incidente"])
+                                        hit_a = df_work[df_work["id_incidente"].astype(str) == id_a]
+                                        if hit_a.empty:
+                                            continue
+                                        rec_a = hit_a.iloc[0].to_dict()
+                                        rec_a["score_risco"] = float(r_ch["score_depois"])
+                                        rec_a["nivel_risco"] = str(r_ch["nivel_depois"])
+                                        rec_a["prioridade"] = str(r_ch["prioridade_depois"])
+                                        if anotar_obs:
+                                            tag_vp = f"[ViaPrev Geo {r_ch['geo_nivel_viaprev']}: {r_ch['resumo_viaprev']}]"
+                                            obs_cur = str(rec_a.get("observacoes") or "").strip()
+                                            obs_cur = re.sub(r"\[ViaPrev Geo \d:[^\]]*\]", "", obs_cur).strip()
+                                            rec_a["observacoes"] = f"{obs_cur} {tag_vp}".strip() if obs_cur else tag_vp
+                                        if usar_sp_inc:
+                                            pay_a = build_power_automate_payload(
+                                                rec_a, {"fluxo_id": rec_a.get("fluxo_id", ""), "prazo_dias": int(rec_a.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                                acao="Upsert",
+                                            )
+                                            ok_i, msg_i = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_a)
+                                            if ok_i:
+                                                df_work = aplicar_delta_local_df(df_work, id_a, rec_a)
+                                                ok_cnt += 1
+                                            else:
+                                                err_list.append(f"{id_a}: {msg_i}")
+                                            time.sleep(0.2)
+                                        else:
+                                            upsert_incidente(rec_a, DEFAULT_DB_PATH, prefixo_id=prefixo_id)
+                                            ok_cnt += 1
+                                        prog.progress(i_a / len(df_to_apply), text=f"Atualizando {i_a}/{len(df_to_apply)}: {id_a}")
+                                    if usar_sp_inc:
+                                        st.session_state["df_incidentes_sp"] = df_work
+                                    st.session_state.pop("vp_lote_prev", None)
+                                    st.session_state.pop("vp_lote_stats", None)
+                                    if err_list:
+                                        st.warning(f"{ok_cnt} atualizado(s), {len(err_list)} falha(s): " + "; ".join(err_list[:5]))
+                                    else:
+                                        st.session_state["_sigeac_toast"] = f"{ok_cnt} incidente(s) terrestre(s) recalculado(s) com ViaPrev!"
+                                        st.rerun()
+
+            st.divider()
+            st.markdown("### 2. Importação Incremental de Novos Acidentes (Data de Corte)")
+            st.caption(
+                "Envie a planilha atualizada (`.xlsx` — tanto no formato original *Investigação do Acidente* quanto no padrão *SIGEAC_Incidentes*). "
+                "O sistema filtra automaticamente o que já existe por **SIEMA / Processo SEI / ID** e importa **apenas os registros novos**."
+            )
+            up_inc = st.file_uploader("Selecionar planilha atualizada (.xlsx):", type=["xlsx"], key="up_inc_excel")
+            if up_inc is not None:
+                novos_recs, st_imp = extrair_novos_registros_excel(
+                    up_inc.read(),
+                    df_incidentes_vivo,
+                    uf_sigla=uf_ativa,
+                    prefixo_id=prefixo_id,
+                    processos_consolidados=set(unit_cfg.get("processos_consolidados_ids") or []),
+                )
+                if not st_imp.get("ok"):
+                    st.error(st_imp.get("erro", "Erro ao ler planilha."))
+                else:
+                    ic1, ic2, ic3 = st.columns(3)
+                    ic1.metric("Linhas na Planilha", st_imp["total_planilha"])
+                    ic2.metric("Já Existentes (Ignorados)", st_imp["ja_existentes"])
+                    ic3.metric("Novos p/ Importar", st_imp["novos"])
+                    st.caption(f"Formato detectado: **{st_imp['formato']}**")
+                    if not novos_recs:
+                        st.success("Base já está 100% em dia com esta planilha — nenhum registro novo encontrado.")
+                    else:
+                        df_nov = pd.DataFrame(novos_recs)
+                        cols_nov = [c for c in ["id_incidente", "processo_tramitacao_sei", "nro_siema", "data_incidente", "origem", "empresa", "produto_harmonizado", "municipio", "estado_investigacao"] if c in df_nov.columns]
+                        st.dataframe(df_nov[cols_nov], use_container_width=True, hide_index=True, height=260)
+                        if st.button(f"📥 Importar Apenas os {len(novos_recs)} Novo(s) Registro(s)", type="primary", key="btn_exec_inc_imp"):
+                            prog_i = st.progress(0.0, text="Importando novos registros...")
+                            ok_n, errs_n = 0, []
+                            df_work_i = df_incidentes_vivo.copy()
+                            for k_i, rec_n in enumerate(novos_recs, start=1):
+                                if usar_sp_inc:
+                                    pay_n = build_power_automate_payload(
+                                        rec_n, {"fluxo_id": rec_n.get("fluxo_id", ""), "prazo_dias": int(rec_n.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                        prefixo_id=prefixo_id, acao="Upsert",
+                                    )
+                                    ok_r, msg_r = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_n)
+                                    if ok_r:
+                                        df_work_i = aplicar_delta_local_df(df_work_i, rec_n["id_incidente"], rec_n)
+                                        ok_n += 1
+                                    else:
+                                        errs_n.append(f"{rec_n['id_incidente']}: {msg_r}")
+                                    time.sleep(0.2)
+                                else:
+                                    upsert_incidente(rec_n, DEFAULT_DB_PATH, prefixo_id=prefixo_id)
+                                    ok_n += 1
+                                prog_i.progress(k_i / len(novos_recs), text=f"Importando {k_i}/{len(novos_recs)}: {rec_n['id_incidente']}")
+                            if usar_sp_inc:
+                                st.session_state["df_incidentes_sp"] = df_work_i
+                            if errs_n:
+                                st.warning(f"{ok_n} importado(s), {len(errs_n)} falha(s): " + "; ".join(errs_n[:5]))
+                            else:
+                                st.session_state["_sigeac_toast"] = f"{ok_n} novo(s) incidente(s) importado(s) com sucesso!"
+                                st.rerun()

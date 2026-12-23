@@ -161,7 +161,7 @@ def parse_sei_bundle(file_bytes: bytes, filename: str) -> Dict[str, Any]:
         full_text_parts.append(txt)
 
     full_text = "\n".join(full_text_parts)
-    meta = extract_metadata_from_text(full_text, filename=filename)
+    meta = extract_metadata_from_text(full_text, filename=filename, docs=docs)
     meta["historico"] = [{"data": d["data"] or "-", "sei": d["sei"] or "-", "descricao": d["descricao"]} for d in docs]
     meta["alertas_auditoria"] = run_audit_checks(full_text, meta)
     meta["texto_bruto_resumo"] = full_text[:12000]
@@ -183,7 +183,77 @@ def _limpar_bacia_texto(raw: str) -> str:
     return s
 
 
-def extract_metadata_from_text(text: str, filename: str = "") -> Dict[str, Any]:
+
+def _detectar_explosao_incendio(docs: List[Dict[str, str]], full_text: str) -> bool:
+    """
+    Detecta explosão/incêndio real nos autos evitando falsos positivos em:
+    - FDS / FISPQ ("Medidas de combate a incêndio", "Perigo de explosão")
+    - Rótulo em branco do formulário P2R2 ("Explosão/ incêndio" sem marcação ✓/✔/☑)
+    - Roteiros/checklists de vistoria ("risco de incêndio", "que não gere faísca")
+    - Frases de negação ("não houve incêndio", "sem incêndio/explosão")
+    """
+    # 1) Campos estruturados oficiais (SIEMA e P2R2 marcado) em qualquer documento não-FDS
+    for d in (docs or []):
+        arq = str(d.get("arquivo") or "").lower()
+        txt = str(d.get("texto") or "")
+        if not txt:
+            continue
+        if any(k in arq for k in ("fds", "fispq")):
+            continue
+        # SIEMA: cabeçalho ou Consequências do Acidente
+        if re.search(r"Consequ[êe]ncias do Acidente[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
+            return True
+        if re.search(r"Relat[óo]rio\s+Comunicado\s*#\d+[\s\S]{0,80}\bV[áa]lida\b[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
+            return True
+        # P2R2: caixa efetivamente marcada com ✓, ✔ ou ☑
+        if re.search(r"(?:Explos[aã]o\s*/\s*inc[eê]ndio[ \t]*[✓✔☑]|[✓✔☑][ \t]*Explos[aã]o\s*/\s*inc[eê]ndio)", txt, re.I):
+            return True
+
+    # 2) Narrativa afirmativa fora de FDS/FISPQ, checklists e formulários P2R2 em branco
+    partes_validas = []
+    if docs:
+        for d in docs:
+            arq = str(d.get("arquivo") or "").lower()
+            txt = str(d.get("texto") or "")
+            if not txt:
+                continue
+            if any(k in arq for k in ("fds", "fispq", "check_list", "checklist", "roteiro_de_inspecao")):
+                continue
+            if re.search(r"medidas de combate a inc[eê]ndio|ficha com dados de seguran[çc]a|ficha de informa[çc][õo]es de seguran[çc]a", txt, re.I):
+                continue
+            # Remove rótulo padrão do formulário P2R2 (sem check)
+            txt_clean = re.sub(r"Desastre natural\s+Explos[aã]o/\s*inc[eê]ndio\s+Mortandade de peixes", " ", txt, flags=re.I)
+            partes_validas.append(txt_clean)
+        texto_busca = "\n".join(partes_validas)
+    else:
+        texto_busca = full_text or ""
+
+    if not texto_busca.strip():
+        return False
+
+    # Remove expressões de prevenção / risco potencial / negação
+    texto_busca = re.sub(
+        r"(?:risco\s+de\s+inc[eê]ndio|combate\s+a\s+inc[eê]ndio|preven[çc][ãa]o\s+de\s+inc[eê]ndio|perigo\s+de\s+explos[aã]o|"
+        r"n[ãa]o\s+houve\s+(?:inc[eê]ndio|explos[aã]o)|sem\s+(?:inc[eê]ndio|explos[aã]o|ind[íi]cios?\s+de\s+inc[eê]ndio)|"
+        r"aus[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|caso\s+de\s+inc[eê]ndio|em\s+casos?\s+de\s+inc[eê]ndio)",
+        " ",
+        texto_busca,
+        flags=re.I,
+    )
+
+    if re.search(
+        r"(?:houve\s+(?:inc[eê]ndio|explos[aã]o)|princ[íi]pio\s+de\s+inc[eê]ndio|pegou\s+fogo|em\s+chamas|"
+        r"ocorr[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|inc[eê]ndio\s+(?:na|no|em|de|durante|atingiu|controlado|extinto|debelado)|"
+        r"explos[aã]o\s+(?:na|no|em|de|do|da|durante))",
+        texto_busca,
+        re.I,
+    ):
+        return True
+
+    return False
+
+
+def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
     """Extração determinística (Regex v1.6) priorizando campos oficiais do SEI, SIEMA e SISO-ANP."""
     out: Dict[str, Any] = {}
 
@@ -347,7 +417,7 @@ def extract_metadata_from_text(text: str, filename: str = "") -> Dict[str, Any]:
     out["sinal_fauna_oleada"] = bool(re.search(r"fauna oleada|fingerprint|pmp-bs.*olead", text, re.I))
     out["sinal_vandalismo"] = bool(re.search(r"vandalismo|furto de carga|trepana[çc][aã]o", text, re.I))
     out["sinal_agua_oleosa"] = bool(re.search(r"[aá]gua oleosa", text, re.I))
-    out["sinal_explosao_incendio"] = bool(re.search(r"explos[aã]o|inc[eê]ndio", text, re.I))
+    out["sinal_explosao_incendio"] = _detectar_explosao_incendio(docs or [], text)
 
     # 11. ONU, Produto(s) e Quantidade (com parser numérico smart)
     m = re.search(r"(?:N[º°]?\s*ONU|ONU)\s*:?\s*(\d{4})\b", text, re.I)
@@ -402,6 +472,7 @@ def extract_metadata_from_text(text: str, filename: str = "") -> Dict[str, Any]:
         if m_q:
             qtd_val, unid_val = _normalizar_unidade_qtd(_parse_number_smart(m_q.group(1)), m_q.group(2))
 
+    prod_raw = re.sub(r"\s*N[º°]?\s*(?:da\s*)?ONU\b.*$", "", prod_raw, flags=re.I).strip()
     out["produto_raw"] = prod_raw
     out["quantidade"] = qtd_val
     out["unidade"] = unid_val
