@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.13 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.14 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -188,6 +188,75 @@ def _lookup_empresa_unificado(cnpj: str, empresa_nome: str, emps_cat: list, lics
     return None
 
 
+
+
+_EMP_OUTRA_OPC = "➕ Outra (digitar manualmente)"
+
+
+def _construir_catalogo_empresas(emps_cat: list, lics_nac: list):
+    """Retorna (opcs_nomes, emp_by_name) unificando empresas_catalogo.json (UF) + licencas_federais.json (Nacional)."""
+    emp_by_name = {}
+    seen_cnpj = set()
+    for fonte, lista in (("unidade", emps_cat or []), ("nacional", lics_nac or [])):
+        for it in lista:
+            if not isinstance(it, dict):
+                continue
+            nm = str(it.get("empresa") or "").strip()
+            if not nm:
+                continue
+            dig = "".join(c for c in str(it.get("cnpj") or "") if c.isdigit())
+            if dig and dig in seen_cnpj:
+                continue
+            if nm not in emp_by_name:
+                emp_by_name[nm] = {
+                    **it,
+                    "licenciamento": it.get("licenciamento") or ("Federal" if fonte == "nacional" else ""),
+                    "_fonte_empresa": fonte,
+                }
+                if dig:
+                    seen_cnpj.add(dig)
+    opcs_nomes = ["", _EMP_OUTRA_OPC] + sorted(emp_by_name.keys(), key=lambda s: s.lower())
+    return opcs_nomes, emp_by_name
+
+
+def _sync_empresa_para_cnpj(pfx: str, emp_by_name: dict):
+    """Callback on_change do selectbox de Empresa: preenche automaticamente CNPJ e Licenciamento."""
+    sel = str(st.session_state.get(f"{pfx}_emp_sel") or "").strip()
+    hit = emp_by_name.get(sel)
+    if hit:
+        st.session_state[f"{pfx}_cnpj"] = str(hit.get("cnpj") or "").strip()
+        lic_h = str(hit.get("licenciamento") or "").strip()
+        if lic_h in {"Federal", "Estadual", "Municipal"}:
+            st.session_state[f"{pfx}_lic"] = lic_h
+
+
+def _sync_cnpj_para_empresa(pfx: str, emps_cat: list, lics_nac: list, emp_by_name: dict):
+    """Callback on_change do campo CNPJ: preenche automaticamente Empresa e Licenciamento se cadastrada."""
+    cnpj_v = str(st.session_state.get(f"{pfx}_cnpj") or "").strip()
+    if not cnpj_v:
+        return
+    hit = _lookup_empresa_unificado(cnpj_v, "", emps_cat, lics_nac)
+    if hit and str(hit.get("empresa") or "").strip():
+        nm_h = str(hit["empresa"]).strip()
+        if nm_h in emp_by_name:
+            st.session_state[f"{pfx}_emp_sel"] = nm_h
+        else:
+            st.session_state[f"{pfx}_emp_sel"] = _EMP_OUTRA_OPC
+            st.session_state[f"{pfx}_emp_txt"] = nm_h
+        lic_h = str(hit.get("licenciamento") or "").strip()
+        if lic_h in {"Federal", "Estadual", "Municipal"}:
+            st.session_state[f"{pfx}_lic"] = lic_h
+    else:
+        # Se havia uma empresa cadastrada selecionada cujo CNPJ não corresponde mais, muda para digitação manual
+        sel_cur = str(st.session_state.get(f"{pfx}_emp_sel") or "").strip()
+        if sel_cur in emp_by_name:
+            dig_cur = "".join(c for c in str(emp_by_name[sel_cur].get("cnpj") or "") if c.isdigit())
+            dig_new = "".join(c for c in cnpj_v if c.isdigit())
+            if dig_cur and dig_new and dig_cur != dig_new:
+                st.session_state[f"{pfx}_emp_sel"] = _EMP_OUTRA_OPC
+                st.session_state[f"{pfx}_emp_txt"] = ""
+
+
 def _lookup_jurisdicao_unificado(municipio: str, jurs_json: dict) -> str:
     if not municipio:
         return ""
@@ -309,6 +378,7 @@ cfg_raw, fluxos_cfg, cat_nac, lics_nac, jurs_json, vocab_json, prods_cat_json, e
     creds.get("url_arquivos", ""), creds.get("webhook_key", ""), usar_sp_arq, uf_ativa
 )
 unit_cfg = build_unit_config(uf_ativa, cfg_raw)
+opcs_empresas_unif, emp_by_name_unif = _construir_catalogo_empresas(emps_cat_json, lics_nac)
 perms = permissoes_do_perfil(perfil_usuario)
 sigla_unid = unit_cfg["sigla_unidade"]
 prefixo_id = unit_cfg["prefixo_id"]
@@ -510,6 +580,9 @@ def _modal_cadastrar_empresa(
                         except Exception:
                             pass
                         _cached_camada_config.clear()
+                        st.session_state.pop("_t1_emp_seed", None)
+                        for _k_s in [k for k in list(st.session_state.keys()) if k.startswith("_t2_ed_seed_")]:
+                            st.session_state.pop(_k_s, None)
                         st.session_state["_sigeac_toast"] = f"Empresa '{m_emp.strip()}' cadastrada no catálogo!"
                         st.rerun()
                     else:
@@ -652,14 +725,56 @@ with tab1:
         todas_origens = sorted(set(list(ORIGENS_MARINHAS | ORIGENS_TERRESTRES) + (vocab_json.get("origens") or [])))
         orig_def = parsed.get("origem", "Ferrovia")
         origem = st.selectbox("Origem do Acidente", todas_origens, index=todas_origens.index(orig_def) if orig_def in todas_origens else 0)
-        cnpj = st.text_input("CNPJ da Concessionária / Licenciada", value=parsed.get("cnpj", ""))
-        emp_db = _lookup_empresa_unificado(cnpj, parsed.get("empresa", ""), emps_cat_json, lics_nac)
-        empresa = st.text_input("Empresa", value=(emp_db["empresa"] if (emp_db and emp_db.get("empresa")) else parsed.get("empresa", "")))
-        if not emp_db and empresa.strip():
-            emp_db = _lookup_empresa_unificado(cnpj, empresa, emps_cat_json, lics_nac)
+
+        # Sincronização bidirecional Empresa (lista pesquisável) <-> CNPJ
+        t1_emp_seed = f"{uploaded.name if uploaded else ''}|{parsed.get('cnpj','')}|{parsed.get('empresa','')}"
+        if st.session_state.get("_t1_emp_seed") != t1_emp_seed:
+            c_init = str(parsed.get("cnpj") or "").strip()
+            e_init = str(parsed.get("empresa") or "").strip()
+            hit_init = _lookup_empresa_unificado(c_init, e_init, emps_cat_json, lics_nac)
+            if hit_init and str(hit_init.get("empresa") or "").strip() in emp_by_name_unif:
+                st.session_state["t1_emp_sel"] = str(hit_init["empresa"]).strip()
+                st.session_state["t1_emp_txt"] = ""
+                st.session_state["t1_cnpj"] = str(hit_init.get("cnpj") or c_init).strip()
+            elif e_init:
+                st.session_state["t1_emp_sel"] = _EMP_OUTRA_OPC
+                st.session_state["t1_emp_txt"] = e_init
+                st.session_state["t1_cnpj"] = c_init
+            else:
+                st.session_state["t1_emp_sel"] = ""
+                st.session_state["t1_emp_txt"] = ""
+                st.session_state["t1_cnpj"] = c_init
+            lic_init_v = (hit_init.get("licenciamento") if (hit_init and hit_init.get("licenciamento") in {"Federal", "Estadual", "Municipal"}) else parsed.get("licenciamento", "Federal"))
+            st.session_state["t1_lic"] = lic_init_v if lic_init_v in {"Federal", "Estadual", "Municipal"} else "Federal"
+            st.session_state["_t1_emp_seed"] = t1_emp_seed
+
+        if st.session_state.get("t1_emp_sel") not in opcs_empresas_unif:
+            st.session_state["t1_emp_sel"] = ""
+
+        emp_sel_t1 = st.selectbox(
+            "Empresa (lista pesquisável — preenche CNPJ):",
+            opcs_empresas_unif,
+            key="t1_emp_sel",
+            on_change=_sync_empresa_para_cnpj,
+            args=("t1", emp_by_name_unif),
+        )
+        if emp_sel_t1 == _EMP_OUTRA_OPC:
+            empresa = st.text_input("Nome da Empresa (não cadastrada):", key="t1_emp_txt")
+        else:
+            empresa = emp_sel_t1
+
+        cnpj = st.text_input(
+            "CNPJ da Concessionária / Licenciada (preenche Empresa):",
+            key="t1_cnpj",
+            on_change=_sync_cnpj_para_empresa,
+            args=("t1", emps_cat_json, lics_nac, emp_by_name_unif),
+        )
+        emp_db = _lookup_empresa_unificado(cnpj, empresa, emps_cat_json, lics_nac)
+
         lic_opts = ["Federal", "Estadual", "Municipal"]
-        lic_def = (emp_db.get("licenciamento") if emp_db and emp_db.get("licenciamento") in lic_opts else parsed.get("licenciamento", "Federal"))
-        licenciamento = st.selectbox("Competência Licenciamento", lic_opts, index=lic_opts.index(lic_def) if lic_def in lic_opts else 0)
+        if st.session_state.get("t1_lic") not in lic_opts:
+            st.session_state["t1_lic"] = "Federal"
+        licenciamento = st.selectbox("Competência Licenciamento", lic_opts, key="t1_lic")
         municipio = st.text_input("Município (Terrestre/Porto)", value=parsed.get("municipio", ""))
 
     with col_c:
@@ -1083,7 +1198,7 @@ with tab1:
         for k_ev in (
             "sei_1a_diligencia", "data_1a_diligencia",
             "sei_relatorio_empresa", "data_relatorio_recebido",
-            "sei_vistoria", "sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "data_arquivamento",
+            "sei_vistoria", "sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "unidade_doc_final", "data_arquivamento",
         ):
             if ev_t1.get(k_ev) and not inc_para_pa.get(k_ev):
                 inc_para_pa[k_ev] = ev_t1[k_ev]
@@ -1473,7 +1588,7 @@ with tab2:
                                 updates_diff = {}
                                 for d in diffs_t2:
                                     if d["campo"] in campos_escolhidos:
-                                        if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "data_arquivamento"} and not perms["concluir_arquivar"]:
+                                        if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "unidade_doc_final", "data_arquivamento"} and not perms["concluir_arquivar"]:
                                             continue
                                         if d["campo"] == "estado_investigacao" and not perms["concluir_arquivar"]:
                                             continue
@@ -1505,101 +1620,330 @@ with tab2:
                                         st.session_state["_sigeac_toast"] = f"{id_sel} atualizado → {upd_r2['estado_investigacao']}"
                                         st.rerun()
 
-                with st.form(f"form_and_{id_sel}", border=True):
-                    e1, e2 = st.columns(2)
-                    with e1:
-                        st.markdown("**Etapa de Apoio / Diligência**")
-                        dt_dil = st.text_input("Data 1ª Diligência (AAAA-MM-DD):", value=str(row.get("data_1a_diligencia") or ""))
-                        sei_dil = st.text_input("Doc. SEI 1ª Diligência:", value=str(row.get("sei_1a_diligencia") or ""))
-                        aut_dil = st.text_input("Autor 1ª Diligência:", value=str(row.get("autor_1a_diligencia") or nome_usuario))
-                        dt_rel_rec = st.text_input("Data Relatório Recebido (AAAA-MM-DD):", value=str(row.get("data_relatorio_recebido") or ""))
-                        sei_rel = st.text_input("Relatório da Empresa (nº SEI):", value=str(row.get("sei_relatorio_empresa") or ""))
-                        sei_vis = st.text_input("Relatório de Vistoria (nº SEI):", value=str(row.get("sei_vistoria") or ""))
-                        cet_ed = st.checkbox(f"{unit_cfg.get('oema_sigla', 'OEMA')} atuou no local", value=str(row.get("cetesb_atuou", "0")).lower() in {"1", "true", "sim"})
-                    with e2:
-                        st.markdown("**Etapa Conclusiva & Autuação (Editor Regional+)**")
-                        dis_conc = not perms["concluir_arquivar"]
-                        est_atual_row = str(row.get("estado_investigacao") or "1.Investigação Não Iniciada").strip()
-                        opcs_est_ed = list(ESTADOS_INVESTIGACAO)
-                        if est_atual_row and est_atual_row not in opcs_est_ed:
-                            opcs_est_ed = [est_atual_row] + opcs_est_ed
-                        est_ed = st.selectbox(
-                            "Estado da Tramitação:",
-                            opcs_est_ed,
-                            index=opcs_est_ed.index(est_atual_row) if est_atual_row in opcs_est_ed else 0,
-                            disabled=dis_conc,
-                        )
-                        sei_fin = st.text_input("Doc. Análise Final (nº SEI):", value=str(row.get("sei_doc_final") or ""), disabled=dis_conc)
-                        dt_fin = st.text_input("Data Doc. Final (AAAA-MM-DD):", value=str(row.get("data_doc_final") or ""), disabled=dis_conc)
-                        tipos_fin = ["", "Informação Técnica", "Laudo Técnico", "Laudo de Constatação", "Parecer", "Despacho", "Outros"]
-                        tf_cur = str(row.get("tipo_doc_final") or "")
-                        tp_fin = st.selectbox("Tipo Doc. Final:", tipos_fin, index=tipos_fin.index(tf_cur) if tf_cur in tipos_fin else 0, disabled=dis_conc)
-                        aut_fin = st.text_input("Autor Doc. Final:", value=str(row.get("autor_doc_final") or ""), disabled=dis_conc)
-                        dt_arq = st.text_input("Data do Arquivamento (AAAA-MM-DD):", value=str(row.get("data_arquivamento") or ""), disabled=dis_conc)
-                        with st.expander("Auto de Infração (Opcional)", expanded=bool(row.get("nro_auto"))):
-                            nro_ai = st.text_input("Nº Auto de Infração:", value=str(row.get("nro_auto") or ""), disabled=dis_conc)
-                            fiscal_ai = st.text_input("Fiscal / Agente:", value=str(row.get("fiscal") or ""), disabled=dis_conc)
-                            dt_multa_ai = st.text_input("Data da Multa (AAAA-MM-DD):", value=str(row.get("data_multa") or ""), disabled=dis_conc)
-                            val_multa_ai = st.number_input("Valor da Multa (R$):", value=float(pd.to_numeric(row.get("valor_multa"), errors="coerce") or 0.0), min_value=0.0, step=1000.0, disabled=dis_conc)
-                            proc_ai = st.text_input("Nº Processo Auto de Infração:", value=str(row.get("processo_ai") or ""), disabled=dis_conc)
-                        obs_ed = st.text_area("Observações:", value=str(row.get("observacoes") or ""), height=70)
+                # Edição Completa do Comunicado (v1.14 — todos os campos abertos + Empresa <-> CNPJ bidirecional)
+                pfx_e = f"t2_{id_sel}"
+                seed_e_key = f"_t2_ed_seed_{id_sel}"
+                row_sig = f"{row.get('empresa','')}|{row.get('cnpj','')}|{row.get('licenciamento','')}"
+                if st.session_state.get(seed_e_key) != row_sig:
+                    c_r = str(row.get("cnpj") or "").strip()
+                    e_r = str(row.get("empresa") or "").strip()
+                    hit_r = _lookup_empresa_unificado(c_r, e_r, emps_cat_json, lics_nac)
+                    if e_r in emp_by_name_unif:
+                        st.session_state[f"{pfx_e}_emp_sel"] = e_r
+                        st.session_state[f"{pfx_e}_emp_txt"] = ""
+                    elif hit_r and str(hit_r.get("empresa") or "").strip() in emp_by_name_unif:
+                        st.session_state[f"{pfx_e}_emp_sel"] = str(hit_r["empresa"]).strip()
+                        st.session_state[f"{pfx_e}_emp_txt"] = ""
+                    elif e_r:
+                        st.session_state[f"{pfx_e}_emp_sel"] = _EMP_OUTRA_OPC
+                        st.session_state[f"{pfx_e}_emp_txt"] = e_r
+                    else:
+                        st.session_state[f"{pfx_e}_emp_sel"] = ""
+                        st.session_state[f"{pfx_e}_emp_txt"] = ""
+                    st.session_state[f"{pfx_e}_cnpj"] = c_r or (str(hit_r.get("cnpj") or "").strip() if hit_r else "")
+                    lic_r = str(row.get("licenciamento") or "").strip()
+                    st.session_state[f"{pfx_e}_lic"] = lic_r if lic_r in {"Federal", "Estadual", "Municipal"} else "Federal"
+                    st.session_state[seed_e_key] = row_sig
 
-                    if st.form_submit_button("💾 Atualizar Andamento", type="primary", use_container_width=True):
-                        campos_upd = {
-                            "data_1a_diligencia": dt_dil.strip(),
-                            "sei_1a_diligencia": sei_dil.strip(),
-                            "autor_1a_diligencia": aut_dil.strip(),
-                            "data_relatorio_recebido": dt_rel_rec.strip(),
-                            "sei_relatorio_empresa": sei_rel.strip(),
-                            "sei_vistoria": sei_vis.strip(),
-                            "cetesb_atuou": int(cet_ed),
-                            "observacoes": obs_ed.strip(),
-                        }
-                        if perms["concluir_arquivar"]:
-                            campos_upd.update({
-                                "sei_doc_final": sei_fin.strip(),
-                                "data_doc_final": dt_fin.strip(),
-                                "tipo_doc_final": tp_fin,
-                                "autor_doc_final": aut_fin.strip(),
-                                "unidade_doc_final": sigla_unid if sei_fin.strip() else str(row.get("unidade_doc_final") or ""),
-                                "data_arquivamento": dt_arq.strip(),
-                                "nro_auto": nro_ai.strip(),
-                                "fiscal": fiscal_ai.strip(),
-                                "data_multa": dt_multa_ai.strip(),
-                                "valor_multa": (val_multa_ai if val_multa_ai > 0 else None),
-                                "processo_ai": proc_ai.strip(),
-                            })
-                        est_alterado_manual = perms["concluir_arquivar"] and (est_ed != est_atual_row)
-                        if est_alterado_manual:
-                            campos_upd["estado_investigacao"] = est_ed
-                        elif perms["concluir_arquivar"] and row.get("estado_investigacao") == "0.Aguardando Revisão":
-                            campos_upd["estado_investigacao"] = ""
+                if st.session_state.get(f"{pfx_e}_emp_sel") not in opcs_empresas_unif:
+                    st.session_state[f"{pfx_e}_emp_sel"] = ""
 
-                        if usar_sp_inc:
-                            rec_merged = {**row, **campos_upd}
-                            if not est_alterado_manual:
-                                rec_merged["estado_investigacao"] = calcular_estado_investigacao(rec_merged)
-                            pay_upd = build_power_automate_payload(
-                                rec_merged,
-                                {"fluxo_id": rec_merged.get("fluxo_id", ""), "prazo_dias": int(rec_merged.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
-                                acao="Upsert",
-                                forcar_estado=est_alterado_manual,
+                with st.container(border=True):
+                    st.markdown(f"#### ✏️ Edição Completa do Comunicado `{id_sel}`")
+                    et_id, et_emp, et_geo, et_tram = st.tabs([
+                        "📋 1. Identificação & Risco",
+                        "🏢 2. Empresa, Origem & Produto",
+                        "📍 3. Localização & Geografia",
+                        "📌 4. Diligências, Conclusão & Autuação",
+                    ])
+
+                    dis_conc = not perms["concluir_arquivar"]
+
+                    with et_id:
+                        i1, i2, i3 = st.columns(3)
+                        with i1:
+                            ed_proc_orig = st.text_input("Processo SEI (Origem):", value=str(row.get("processo_origem_sei") or ""), key=f"{pfx_e}_po")
+                            ed_proc_tram = st.text_input("Processo SEI (Tramitação):", value=str(row.get("processo_tramitacao_sei") or ""), key=f"{pfx_e}_pt")
+                            ed_siema = st.text_input("Nº SIEMA:", value=str(row.get("nro_siema") or ""), key=f"{pfx_e}_siema")
+                            val_opcs = ["", "Validado", "Não Validado"]
+                            val_cur = str(row.get("validacao") or "").strip()
+                            if val_cur and val_cur not in val_opcs:
+                                val_opcs.append(val_cur)
+                            ed_valid = st.selectbox("Validação SIEMA:", val_opcs, index=val_opcs.index(val_cur) if val_cur in val_opcs else 0, key=f"{pfx_e}_val")
+                        with i2:
+                            ed_cadinc = st.text_input("CADINC (Petrobras):", value=str(row.get("cadinc") or ""), key=f"{pfx_e}_cad")
+                            ed_dt_inc = st.text_input("Data do Incidente (AAAA-MM-DD):", value=str(row.get("data_incidente") or ""), key=f"{pfx_e}_dtinc")
+                            ed_dt_rem = st.text_input("Data 1ª Remessa (AAAA-MM-DD):", value=str(row.get("data_1a_remessa") or ""), key=f"{pfx_e}_dtrem")
+                            ed_prazo = st.number_input("Prazo Relatório (dias):", value=int(pd.to_numeric(row.get("prazo_relatorio_dias"), errors="coerce") or 30), min_value=1, max_value=365, key=f"{pfx_e}_prz")
+                        with i3:
+                            ed_srv_resp = st.text_input("Servidor Responsável (Atribuição):", value=str(row.get("servidor_responsavel") or ""), key=f"{pfx_e}_srv")
+                            ed_fluxo = st.text_input("Fluxo ID:", value=str(row.get("fluxo_id") or ""), key=f"{pfx_e}_flx")
+                            prio_opcs = ["", "Prioritário", "Não Prioritário"]
+                            prio_cur = str(row.get("prioridade") or "").strip()
+                            if prio_cur and prio_cur not in prio_opcs:
+                                prio_opcs.append(prio_cur)
+                            ed_prio = st.selectbox("Prioridade:", prio_opcs, index=prio_opcs.index(prio_cur) if prio_cur in prio_opcs else 0, key=f"{pfx_e}_prio")
+                            ed_nivel = st.text_input("Nível de Risco:", value=str(row.get("nivel_risco") or ""), key=f"{pfx_e}_nvl")
+                            sc_cur = pd.to_numeric(row.get("score_risco"), errors="coerce")
+                            ed_score = st.number_input("Score de Risco:", value=float(sc_cur) if pd.notna(sc_cur) else 0.0, step=0.5, format="%.2f", key=f"{pfx_e}_scr")
+
+                    with et_emp:
+                        m1, m2 = st.columns(2)
+                        with m1:
+                            st.markdown("**Empresa & Licenciamento**")
+                            emp_sel_t2 = st.selectbox(
+                                "Empresa (lista pesquisável — preenche CNPJ):",
+                                opcs_empresas_unif,
+                                key=f"{pfx_e}_emp_sel",
+                                on_change=_sync_empresa_para_cnpj,
+                                args=(pfx_e, emp_by_name_unif),
                             )
-                            ok_u, msg_u = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_upd)
-                            if ok_u:
-                                st.session_state["df_incidentes_sp"] = aplicar_delta_local_df(df_incidentes_vivo, id_sel, rec_merged)
-                                st.session_state["_sigeac_toast"] = f"{id_sel} atualizado no SharePoint → {rec_merged['estado_investigacao']}"
-                                st.rerun()
+                            if emp_sel_t2 == _EMP_OUTRA_OPC:
+                                ed_empresa = st.text_input("Nome da Empresa (digitar):", key=f"{pfx_e}_emp_txt")
                             else:
-                                st.error(f"Falha ao atualizar no SharePoint: {msg_u}")
-                        else:
-                            upd_rec = update_incidente_andamento(
-                                id_sel, campos_upd, DEFAULT_DB_PATH,
-                                permitir_encerramento=perms["concluir_arquivar"],
-                                forcar_estado=est_alterado_manual,
+                                ed_empresa = emp_sel_t2
+
+                            ed_cnpj = st.text_input(
+                                "CNPJ (digite para preencher Empresa):",
+                                key=f"{pfx_e}_cnpj",
+                                on_change=_sync_cnpj_para_empresa,
+                                args=(pfx_e, emps_cat_json, lics_nac, emp_by_name_unif),
                             )
-                            st.session_state["_sigeac_toast"] = f"{id_sel} atualizado → {upd_rec['estado_investigacao']}"
-                            st.rerun()
+                            emp_hit_t2 = _lookup_empresa_unificado(ed_cnpj, ed_empresa, emps_cat_json, lics_nac)
+                            if (ed_cnpj.strip() or ed_empresa.strip()) and not emp_hit_t2:
+                                if st.button("🏢 Cadastrar esta Empresa no Catálogo", key=f"{pfx_e}_btn_cad_emp"):
+                                    _modal_cadastrar_empresa(
+                                        cnpj_init=ed_cnpj.strip(),
+                                        empresa_init=ed_empresa.strip(),
+                                        lic_init=str(st.session_state.get(f"{pfx_e}_lic") or "Federal"),
+                                        tipologia_init=str(row.get("origem") or ""),
+                                    )
+                            lic_opcs_e = ["Federal", "Estadual", "Municipal"]
+                            if st.session_state.get(f"{pfx_e}_lic") not in lic_opcs_e:
+                                st.session_state[f"{pfx_e}_lic"] = "Federal"
+                            ed_lic = st.selectbox("Competência Licenciamento:", lic_opcs_e, key=f"{pfx_e}_lic")
+
+                            orig_opcs_e = [""] + sorted(set(list(ORIGENS_MARINHAS | ORIGENS_TERRESTRES) + (vocab_json.get("origens") or [])))
+                            orig_cur_e = str(row.get("origem") or "").strip()
+                            if orig_cur_e and orig_cur_e not in orig_opcs_e:
+                                orig_opcs_e.append(orig_cur_e)
+                            ed_origem = st.selectbox("Origem do Acidente:", orig_opcs_e, index=orig_opcs_e.index(orig_cur_e) if orig_cur_e in orig_opcs_e else 0, key=f"{pfx_e}_ori")
+
+                        with m2:
+                            st.markdown("**Produto, Volume & Ambiente**")
+                            prods_cat_map_e = {
+                                str(p.get("nome_comercial") or "").strip().lower(): p
+                                for p in (prods_cat_json or [])
+                                if str(p.get("nome_comercial") or "").strip()
+                            }
+                            nomes_prods_e = sorted([str(p.get("nome_comercial") or "").strip() for p in (prods_cat_json or []) if str(p.get("nome_comercial") or "").strip()])
+                            prod_cur_e = str(row.get("produto_harmonizado") or row.get("residuo_potencial") or "").strip()
+                            opcs_prd_e = ["", "➕ Outro (digitar manualmente)"] + nomes_prods_e
+                            if prod_cur_e and prod_cur_e in nomes_prods_e:
+                                idx_pe = opcs_prd_e.index(prod_cur_e)
+                                prd_txt_def = ""
+                            elif prod_cur_e:
+                                idx_pe = 1
+                                prd_txt_def = prod_cur_e
+                            else:
+                                idx_pe = 0
+                                prd_txt_def = ""
+                            prd_sel_e = st.selectbox("Produto (catálogo pesquisável):", opcs_prd_e, index=idx_pe, key=f"{pfx_e}_prd_sel")
+                            if prd_sel_e == "➕ Outro (digitar manualmente)":
+                                ed_produto = st.text_input("Nome do Produto (digitar):", value=prd_txt_def, key=f"{pfx_e}_prd_txt")
+                            else:
+                                ed_produto = prd_sel_e
+
+                            # Se trocou para produto do catálogo, sugere ONU e Classe 9.966 se estiverem vazios
+                            p_cat_hit_e = prods_cat_map_e.get(ed_produto.strip().lower(), {}) if ed_produto else {}
+                            onu_cur_e = str(row.get("nro_onu") or "").strip() or str(p_cat_hit_e.get("nro_onu") or "")
+                            cls9_cur_e = str(row.get("classe_perigo_9966") or "").strip()
+                            if (not cls9_cur_e or cls9_cur_e == "Sem Informação") and p_cat_hit_e:
+                                cls9_cur_e = str(p_cat_hit_e.get("classe_9966") or p_cat_hit_e.get("nocividade_pura") or cls9_cur_e)
+
+                            p_c1, p_c2 = st.columns(2)
+                            ed_onu = p_c1.text_input("Nº ONU:", value=onu_cur_e, key=f"{pfx_e}_onu")
+                            opcs_c9_e = [""] + _OPCS_CLASSE_9966_T1
+                            if cls9_cur_e and cls9_cur_e not in opcs_c9_e:
+                                opcs_c9_e.append(cls9_cur_e)
+                            ed_cls9966 = p_c2.selectbox("Classe 9.966 / Nocividade:", opcs_c9_e, index=opcs_c9_e.index(cls9_cur_e) if cls9_cur_e in opcs_c9_e else 0, key=f"{pfx_e}_c9")
+
+                            q_c1, q_c2 = st.columns(2)
+                            q_cur_e = pd.to_numeric(row.get("quantidade"), errors="coerce")
+                            ed_qtd = q_c1.number_input("Quantidade:", value=float(q_cur_e) if pd.notna(q_cur_e) else 0.0, min_value=0.0, format="%.4f", key=f"{pfx_e}_qtd")
+                            unid_opcs_e = ["", "m3", "t", "unidade"]
+                            u_cur_e = str(row.get("unidade") or "m3").strip()
+                            if u_cur_e and u_cur_e not in unid_opcs_e:
+                                unid_opcs_e.append(u_cur_e)
+                            ed_unid = q_c2.selectbox("Unidade:", unid_opcs_e, index=unid_opcs_e.index(u_cur_e) if u_cur_e in unid_opcs_e else 1, key=f"{pfx_e}_unid")
+
+                            amb_opcs_e = [""] + (vocab_json.get("ambientes") or ["Solo", "Rio/córrego", "Mar", "Nenhum", "Atmosfera", "Lago", "Praia", "Fauna", "Flora", "Unidade de Conservação Federal", "Unidade de Conservação Estadual/Municipal", "Outro(s)"])
+                            amb_cur_e = str(row.get("ambiente_sensivel") or "").strip()
+                            if amb_cur_e and amb_cur_e not in amb_opcs_e:
+                                amb_opcs_e.append(amb_cur_e)
+                            ed_amb = st.selectbox("Ambiente Sensível Afetado:", amb_opcs_e, index=amb_opcs_e.index(amb_cur_e) if amb_cur_e in amb_opcs_e else 0, key=f"{pfx_e}_amb")
+                            cet_ed = st.checkbox(f"{unit_cfg.get('oema_sigla', 'OEMA')} atuou no local", value=str(row.get("cetesb_atuou", "0")).lower() in {"1", "true", "sim"}, key=f"{pfx_e}_cet")
+
+                    with et_geo:
+                        g1, g2 = st.columns(2)
+                        with g1:
+                            ed_mun = st.text_input("Município:", value=str(row.get("municipio") or ""), key=f"{pfx_e}_mun")
+                            jur_cur_e = str(row.get("jurisdicao") or "").strip()
+                            if not jur_cur_e and ed_mun.strip():
+                                jur_cur_e = _lookup_jurisdicao_unificado(ed_mun.strip(), jurs_json)
+                            ed_jur = st.text_input("Jurisdição (UT / Supes):", value=jur_cur_e, key=f"{pfx_e}_jur")
+                            ed_loc = st.text_input("Localidade (Km / Trecho / Porto):", value=str(row.get("localidade") or ""), key=f"{pfx_e}_loc")
+                            bac_opcs_e = [""] + (vocab_json.get("bacias") or ["Bacia de Santos", "Bacia de Campos", "Outras Bacias"])
+                            bac_cur_e = str(row.get("bacia") or "").strip()
+                            if bac_cur_e and bac_cur_e not in bac_opcs_e:
+                                bac_opcs_e.append(bac_cur_e)
+                            ed_bacia = st.selectbox("Bacia Sedimentar:", bac_opcs_e, index=bac_opcs_e.index(bac_cur_e) if bac_cur_e in bac_opcs_e else 0, key=f"{pfx_e}_bac")
+                        with g2:
+                            lat_cur_e = pd.to_numeric(row.get("lat_dec"), errors="coerce")
+                            lon_cur_e = pd.to_numeric(row.get("lon_dec"), errors="coerce")
+                            dist_cur_e = pd.to_numeric(row.get("dist_costa_km"), errors="coerce")
+                            ed_lat = st.number_input("Latitude (SIRGAS2000):", value=float(lat_cur_e) if pd.notna(lat_cur_e) else 0.0, format="%.6f", key=f"{pfx_e}_lat")
+                            ed_lon = st.number_input("Longitude (SIRGAS2000):", value=float(lon_cur_e) if pd.notna(lon_cur_e) else 0.0, format="%.6f", key=f"{pfx_e}_lon")
+                            ed_dist = st.number_input("Distância da Costa (km):", value=float(dist_cur_e) if pd.notna(dist_cur_e) else 0.0, min_value=0.0, format="%.2f", key=f"{pfx_e}_dist")
+                            prof_opcs_e = [""] + (vocab_json.get("faixas_profundidade") or ["0-500", "501 - 1000", "1001 - 1500", "1501 - 2000", "2001 - 2500", "Sem Informação"])
+                            prof_cur_e = str(row.get("profundidade") or "").strip()
+                            if prof_cur_e and prof_cur_e not in prof_opcs_e:
+                                prof_opcs_e.append(prof_cur_e)
+                            ed_prof = st.selectbox("Profundidade (m):", prof_opcs_e, index=prof_opcs_e.index(prof_cur_e) if prof_cur_e in prof_opcs_e else 0, key=f"{pfx_e}_prof")
+
+                    with et_tram:
+                        e1, e2 = st.columns(2)
+                        with e1:
+                            st.markdown("**Etapa de Apoio / Diligência**")
+                            dt_dil = st.text_input("Data 1ª Diligência (AAAA-MM-DD):", value=str(row.get("data_1a_diligencia") or ""), key=f"{pfx_e}_dtdil")
+                            sei_dil = st.text_input("Doc. SEI 1ª Diligência:", value=str(row.get("sei_1a_diligencia") or ""), key=f"{pfx_e}_seidil")
+                            aut_dil = st.text_input("Autor 1ª Diligência:", value=str(row.get("autor_1a_diligencia") or nome_usuario), key=f"{pfx_e}_autdil")
+                            dt_rel_rec = st.text_input("Data Relatório Recebido (AAAA-MM-DD):", value=str(row.get("data_relatorio_recebido") or ""), key=f"{pfx_e}_dtrel")
+                            sei_rel = st.text_input("Relatório da Empresa (nº SEI):", value=str(row.get("sei_relatorio_empresa") or ""), key=f"{pfx_e}_seirel")
+                            sei_vis = st.text_input("Relatório de Vistoria (nº SEI):", value=str(row.get("sei_vistoria") or ""), key=f"{pfx_e}_seivis")
+                            obs_ed = st.text_area("Observações:", value=str(row.get("observacoes") or ""), height=85, key=f"{pfx_e}_obs")
+                        with e2:
+                            st.markdown("**Etapa Conclusiva & Autuação (Editor Regional+)**")
+                            est_atual_row = str(row.get("estado_investigacao") or "1.Investigação Não Iniciada").strip()
+                            opcs_est_ed = list(ESTADOS_INVESTIGACAO)
+                            if est_atual_row and est_atual_row not in opcs_est_ed:
+                                opcs_est_ed = [est_atual_row] + opcs_est_ed
+                            est_ed = st.selectbox(
+                                "Estado da Tramitação:",
+                                opcs_est_ed,
+                                index=opcs_est_ed.index(est_atual_row) if est_atual_row in opcs_est_ed else 0,
+                                disabled=dis_conc,
+                                key=f"{pfx_e}_est",
+                            )
+                            sei_fin = st.text_input("Doc. Análise Final (nº SEI):", value=str(row.get("sei_doc_final") or ""), disabled=dis_conc, key=f"{pfx_e}_seifin")
+                            dt_fin = st.text_input("Data Doc. Final (AAAA-MM-DD):", value=str(row.get("data_doc_final") or ""), disabled=dis_conc, key=f"{pfx_e}_dtfin")
+                            tipos_fin = ["", "Informação Técnica", "Laudo Técnico", "Laudo de Constatação", "Parecer", "Relatório de Vistoria", "Despacho", "Outros"]
+                            tf_cur = str(row.get("tipo_doc_final") or "").strip()
+                            if tf_cur and tf_cur not in tipos_fin:
+                                tipos_fin.append(tf_cur)
+                            tp_fin = st.selectbox("Tipo Doc. Final:", tipos_fin, index=tipos_fin.index(tf_cur) if tf_cur in tipos_fin else 0, disabled=dis_conc, key=f"{pfx_e}_tpfin")
+                            aut_fin = st.text_input("Autor Doc. Final:", value=str(row.get("autor_doc_final") or ""), disabled=dis_conc, key=f"{pfx_e}_autfin")
+                            unid_fin = st.text_input("Unidade Doc. Final:", value=str(row.get("unidade_doc_final") or ""), disabled=dis_conc, key=f"{pfx_e}_unidfin")
+                            dt_arq = st.text_input("Data do Arquivamento (AAAA-MM-DD):", value=str(row.get("data_arquivamento") or ""), disabled=dis_conc, key=f"{pfx_e}_dtarq")
+                            with st.expander("Auto de Infração (Opcional)", expanded=bool(row.get("nro_auto"))):
+                                nro_ai = st.text_input("Nº Auto de Infração:", value=str(row.get("nro_auto") or ""), disabled=dis_conc, key=f"{pfx_e}_ai")
+                                fiscal_ai = st.text_input("Fiscal / Agente:", value=str(row.get("fiscal") or ""), disabled=dis_conc, key=f"{pfx_e}_fisc")
+                                dt_multa_ai = st.text_input("Data da Multa (AAAA-MM-DD):", value=str(row.get("data_multa") or ""), disabled=dis_conc, key=f"{pfx_e}_dtmul")
+                                val_multa_ai = st.number_input("Valor da Multa (R$):", value=float(pd.to_numeric(row.get("valor_multa"), errors="coerce") or 0.0), min_value=0.0, step=1000.0, disabled=dis_conc, key=f"{pfx_e}_vmul")
+                                proc_ai = st.text_input("Nº Processo Auto de Infração:", value=str(row.get("processo_ai") or ""), disabled=dis_conc, key=f"{pfx_e}_pai")
+
+                    if st.button("💾 Salvar Todas as Alterações do Comunicado", type="primary", use_container_width=True, key=f"{pfx_e}_btn_save_all"):
+                        if not permitir_acao_sem_duplo_clique(st.session_state, f"upd_{id_sel}", 3.0):
+                            st.warning("Aguarde alguns segundos antes de clicar novamente.")
+                        else:
+                            campos_upd = {
+                                "processo_origem_sei": ed_proc_orig.strip(),
+                                "processo_tramitacao_sei": ed_proc_tram.strip(),
+                                "nro_siema": ed_siema.strip(),
+                                "validacao": ed_valid,
+                                "cadinc": ed_cadinc.strip(),
+                                "data_incidente": ed_dt_inc.strip(),
+                                "data_1a_remessa": ed_dt_rem.strip(),
+                                "prazo_relatorio_dias": int(ed_prazo),
+                                "servidor_responsavel": ed_srv_resp.strip(),
+                                "fluxo_id": ed_fluxo.strip(),
+                                "prioridade": ed_prio,
+                                "nivel_risco": ed_nivel.strip(),
+                                "score_risco": (float(ed_score) if ed_score > 0 else row.get("score_risco")),
+                                "empresa": ed_empresa.strip(),
+                                "cnpj": ed_cnpj.strip(),
+                                "licenciamento": ed_lic,
+                                "origem": ed_origem,
+                                "produto_harmonizado": ed_produto.strip(),
+                                "residuo_potencial": ed_produto.strip(),
+                                "nro_onu": ed_onu.strip(),
+                                "classe_perigo_9966": ed_cls9966,
+                                "quantidade": float(ed_qtd),
+                                "unidade": ed_unid,
+                                "ambiente_sensivel": ed_amb,
+                                "cetesb_atuou": int(cet_ed),
+                                "municipio": ed_mun.strip(),
+                                "jurisdicao": ed_jur.strip() or (_lookup_jurisdicao_unificado(ed_mun.strip(), jurs_json) if ed_mun.strip() else ""),
+                                "localidade": ed_loc.strip(),
+                                "bacia": ed_bacia,
+                                "lat_dec": (float(ed_lat) if ed_lat != 0.0 else None),
+                                "lon_dec": (float(ed_lon) if ed_lon != 0.0 else None),
+                                "dist_costa_km": (float(ed_dist) if ed_dist > 0.0 else None),
+                                "profundidade": ed_prof,
+                                "data_1a_diligencia": dt_dil.strip(),
+                                "sei_1a_diligencia": sei_dil.strip(),
+                                "autor_1a_diligencia": aut_dil.strip(),
+                                "data_relatorio_recebido": dt_rel_rec.strip(),
+                                "sei_relatorio_empresa": sei_rel.strip(),
+                                "sei_vistoria": sei_vis.strip(),
+                                "observacoes": obs_ed.strip(),
+                            }
+                            if perms["concluir_arquivar"]:
+                                campos_upd.update({
+                                    "sei_doc_final": sei_fin.strip(),
+                                    "data_doc_final": dt_fin.strip(),
+                                    "tipo_doc_final": tp_fin,
+                                    "autor_doc_final": aut_fin.strip(),
+                                    "unidade_doc_final": unid_fin.strip() or (sigla_unid if sei_fin.strip() else ""),
+                                    "data_arquivamento": dt_arq.strip(),
+                                    "nro_auto": nro_ai.strip(),
+                                    "fiscal": fiscal_ai.strip(),
+                                    "data_multa": dt_multa_ai.strip(),
+                                    "valor_multa": (val_multa_ai if val_multa_ai > 0 else None),
+                                    "processo_ai": proc_ai.strip(),
+                                })
+                            est_alterado_manual = perms["concluir_arquivar"] and (est_ed != est_atual_row)
+                            if est_alterado_manual:
+                                campos_upd["estado_investigacao"] = est_ed
+                            elif perms["concluir_arquivar"] and row.get("estado_investigacao") == "0.Aguardando Revisão":
+                                campos_upd["estado_investigacao"] = ""
+
+                            if usar_sp_inc:
+                                rec_merged = {**row, **campos_upd}
+                                if not est_alterado_manual:
+                                    rec_merged["estado_investigacao"] = calcular_estado_investigacao(rec_merged)
+                                pay_upd = build_power_automate_payload(
+                                    rec_merged,
+                                    {"fluxo_id": rec_merged.get("fluxo_id", ""), "prazo_dias": int(rec_merged.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                    acao="Upsert",
+                                    forcar_estado=est_alterado_manual,
+                                )
+                                ok_u, msg_u = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_upd)
+                                if ok_u:
+                                    st.session_state["df_incidentes_sp"] = aplicar_delta_local_df(df_incidentes_vivo, id_sel, rec_merged)
+                                    st.session_state[seed_e_key] = f"{rec_merged.get('empresa','')}|{rec_merged.get('cnpj','')}|{rec_merged.get('licenciamento','')}"
+                                    st.session_state["_sigeac_toast"] = f"{id_sel} atualizado no SharePoint → {rec_merged['estado_investigacao']}"
+                                    st.rerun()
+                                else:
+                                    st.error(f"Falha ao atualizar no SharePoint: {msg_u}")
+                            else:
+                                upd_rec = update_incidente_andamento(
+                                    id_sel, campos_upd, DEFAULT_DB_PATH,
+                                    permitir_encerramento=perms["concluir_arquivar"],
+                                    forcar_estado=est_alterado_manual,
+                                )
+                                st.session_state["_sigeac_toast"] = f"{id_sel} atualizado → {upd_rec['estado_investigacao']}"
+                                st.rerun()
 
                 if perms["excluir_registro"]:
                     with st.expander("🗑️ Zona de Exclusão (Administrador)", expanded=False):

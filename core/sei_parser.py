@@ -346,6 +346,39 @@ def _eh_ato_ceneac(txt: str) -> bool:
     ))
 
 
+
+def _extrair_unidade_emissora_sei(txt: str, de_unid_hint: str = "") -> str:
+    """Extrai a sigla curta da unidade emissora de um documento SEI (ex.: UT-CARAGUATATUBA-SP, NUPAEM-SP)."""
+    if de_unid_hint:
+        # Ex.: 'UT-CARAGUATATUBA-SP/Supes-SP' -> 'UT-CARAGUATATUBA-SP'; 'Nupaem-SP/Dipam-SP/Supes-SP' -> 'NUPAEM-SP'
+        prim = de_unid_hint.split("/")[0].strip()
+        if prim:
+            return prim.upper() if re.match(r"^(?:UT-|NUPAEM|DIPAM|DIFIS|CENEAC|SUPES)", prim, re.I) else prim
+
+    # Cabeçalho padrão SEI: 'Informação Técnica nº 12/2026-Nupaem-SP/Dipam-SP' ou 'Relatório de Vistoria nº 15/2026-UT-SÃO JOSÉ DO RIO PRETO-SP/Supes-SP'
+    m_hdr = re.search(
+        r"(?:Despacho|Informa[çc][ãa]o\s+T[ée]cnica|Laudo\s+T[ée]cnico|Laudo\s+de\s+Constata[çc][ãa]o|Parecer(?:\s+T[ée]cnico)?|Relat[óo]rio\s+de\s+Vistoria|Of[íi]cio)\s+n[º°]?\s*\d+/\d{4}-([^\n]+)",
+        txt[:2200],
+        re.I,
+    )
+    if m_hdr:
+        prim = m_hdr.group(1).split("/")[0].strip()
+        if prim:
+            return prim.upper() if re.match(r"^(?:UT-|NUPAEM|DIPAM|DIFIS|CENEAC|SUPES)", prim, re.I) else prim
+
+    # Fallback por nome extenso no cabeçalho do SEI
+    m_ut = re.search(r"UNIDADE\s+T[ÉE]CNICA\s+EM\s+([A-ZÀ-ÿ\s]+?)\s*-\s*([A-Z]{2})\b", txt[:1500])
+    if m_ut:
+        cid = re.sub(r"\s+", " ", m_ut.group(1)).strip().upper()
+        return f"UT-{cid}-{m_ut.group(2).upper()}"
+    m_nup = re.search(r"EQUIPE\s+T[ÉE]CNICA\s+DE\s+PREVEN[ÇC][ÃA]O\s+E\s+ATENDIMENTO\s+[ÀA]S\s+EMERG[ÊE]NCIAS\s+AMBIENTAIS\s*-\s*([A-Z]{2})\b", txt[:1500])
+    if m_nup:
+        return f"NUPAEM-{m_nup.group(1).upper()}"
+    if re.search(r"CENTRO\s+NACIONAL\s+DE\s+EMERG[ÊE]NCIAS\s+AMBIENTAIS", txt[:1500]):
+        return "CENEAC"
+    return ""
+
+
 def _extrair_assinante_sei(txt: str) -> str:
     m = re.search(r"Documento assinado eletronicamente por\s+([A-ZÀ-ÿ][A-ZÀ-ÿ\s'\.-]{3,60}?),", txt, re.I)
     if m:
@@ -391,10 +424,12 @@ def analisar_evolucao_processo(
         "sei_vistoria": "",
         "data_vistoria": "",
         "autor_vistoria": "",
+        "unidade_vistoria": "",
         "sei_doc_final": "",
         "data_doc_final": "",
         "tipo_doc_final": "",
         "autor_doc_final": "",
+        "unidade_doc_final": "",
         "data_arquivamento": "",
         "sei_despacho_encerramento": "",
         "motivo_encerramento_simplificado": "",
@@ -428,7 +463,7 @@ def analisar_evolucao_processo(
             ev["data_1a_diligencia"] = dt_v
             ev["tipo_1a_diligencia"] = tipo_v
 
-    def _registrar_doc_final(sei_v: str, dt_v: str, tipo_v: str, autor_v: str, prioridade: int):
+    def _registrar_doc_final(sei_v: str, dt_v: str, tipo_v: str, autor_v: str, prioridade: int, unidade_v: str = ""):
         nonlocal doc_final_prioridade
         if not sei_v:
             return
@@ -437,6 +472,7 @@ def analisar_evolucao_processo(
             ev["data_doc_final"] = dt_v
             ev["tipo_doc_final"] = tipo_v
             ev["autor_doc_final"] = autor_v
+            ev["unidade_doc_final"] = unidade_v
             doc_final_prioridade = prioridade
 
     for d in (docs or []):
@@ -497,9 +533,9 @@ def analisar_evolucao_processo(
                     doc_conclusivo_ut = sei
                     if doc_final_prioridade < 3:
                         if ev["sei_vistoria"] and re.search(r"relat[óo]rio\s+de\s+vistoria", txt, re.I):
-                            _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2)
+                            _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2, unidade_v=ev["unidade_vistoria"])
                         else:
-                            _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=1)
+                            _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=1, unidade_v=_extrair_unidade_emissora_sei(txt, de_unid))
                 if re.search(r"retifica[çc][ãa]o.*ceneac|encaminhamento\s+ao\s+ceneac\s+para\s+retifica", txt, re.I):
                     pediu_retif_ceneac = True
 
@@ -533,9 +569,9 @@ def analisar_evolucao_processo(
                             ev["data_arquivamento"] = dt_iso
                     # Prioridade 0: SÓ vira doc_final se NÃO houver doc técnico (3), vistoria conclusiva (2) nem despacho conclusivo da UT (1)
                     if doc_final_prioridade < 0 and ev["sei_vistoria"] and re.search(r"relat[óo]rio\s+de\s+vistoria", bloco_analise, re.I):
-                        _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2)
+                        _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2, unidade_v=ev["unidade_vistoria"])
                     else:
-                        _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=0)
+                        _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=0, unidade_v=_extrair_unidade_emissora_sei(txt, de_unid))
 
                     if eh_motivo_oema:
                         encerrado_simplificado_oema = True
@@ -579,6 +615,7 @@ def analisar_evolucao_processo(
                 ev["sei_vistoria"] = sei
                 ev["data_vistoria"] = dt_iso
                 ev["autor_vistoria"] = _extrair_assinante_sei(txt)
+                ev["unidade_vistoria"] = _extrair_unidade_emissora_sei(txt)
             if eh_df or not eh_ceneac:
                 _registrar_1a_dil(sei, dt_iso, "Relatório de Vistoria")
             continue
@@ -599,7 +636,7 @@ def analisar_evolucao_processo(
                 tp_doc = "Laudo Técnico"
             else:
                 tp_doc = "Parecer"
-            _registrar_doc_final(sei, dt_iso, tp_doc, _extrair_assinante_sei(txt), prioridade=3)
+            _registrar_doc_final(sei, dt_iso, tp_doc, _extrair_assinante_sei(txt), prioridade=3, unidade_v=_extrair_unidade_emissora_sei(txt))
             if eh_df or not eh_ceneac:
                 _registrar_1a_dil(sei, dt_iso, tp_doc)
             continue
@@ -698,6 +735,7 @@ def comparar_com_registro_existente(meta: Dict[str, Any], registro_base: Dict[st
         ("data_doc_final", "Data Doc. Final", ev.get("data_doc_final", "")),
         ("tipo_doc_final", "Tipo Doc. Final", ev.get("tipo_doc_final", "")),
         ("autor_doc_final", "Autor Doc. Final", ev.get("autor_doc_final", "")),
+        ("unidade_doc_final", "Unidade Doc. Final", ev.get("unidade_doc_final", "")),
         ("data_arquivamento", "Data do Arquivamento", ev.get("data_arquivamento", "")),
         ("estado_investigacao", "Estado da Tramitação (Sugerido)", ev.get("estado_sugerido", "")),
     ]
