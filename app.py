@@ -412,6 +412,43 @@ df_autuacoes_vivo = _carregar_df_autuacoes()
 # ------------------------------------------------------------------
 # 2.5 JANELAS MODAIS DE CADASTRO RÁPIDO (EMPRESA & PRODUTO — v1.12)
 # ------------------------------------------------------------------
+
+_OPCS_CLASSE_9966_T1 = [
+    "A", "B", "C", "D", "OS",
+    "Nociva - Bioacumulativa", "Nociva - Não Bioacumulativa",
+    "Não Nociva - Bioacumulativa", "Não Nociva - Não Bioacumulativa",
+    "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
+]
+
+
+def _atributos_risco_catalogo(
+    nome_prod: str,
+    prods_cat_map: dict,
+    onu_table: dict,
+    onu_fallback: str = "",
+) -> dict:
+    """Resolve atributos de risco (ONU, Classe ONU, GHS e Classe 9.966/Provisória) a partir do catálogo da UF + tabela ONU/GHS."""
+    nm = str(nome_prod or "").strip()
+    cat_hit = prods_cat_map.get(nm.lower(), {}) if nm else {}
+    nro_onu = str(cat_hit.get("nro_onu") or onu_fallback or "").strip()
+    onu_hit = onu_table.get(nro_onu, {}) if nro_onu else {}
+
+    cls_onu = str(cat_hit.get("classe_onu") or onu_hit.get("classe_onu") or "").strip()
+    ghs = str(cat_hit.get("frases_ghs") or onu_hit.get("frases_ghs") or "").strip()
+    c9966 = str(cat_hit.get("classe_9966") or cat_hit.get("nocividade_pura") or "Sem Informação").strip()
+    if c9966 not in _OPCS_CLASSE_9966_T1:
+        c9966 = "Sem Informação"
+
+    return {
+        "encontrado_catalogo": bool(cat_hit),
+        "nome_oficial": str(cat_hit.get("nome_comercial") or nm).strip(),
+        "nro_onu": nro_onu,
+        "classe_onu": cls_onu,
+        "frases_ghs": ghs,
+        "classe_9966": c9966,
+    }
+
+
 @st.dialog("🏢 Cadastrar Nova Empresa no Catálogo")
 def _modal_cadastrar_empresa(
     cnpj_init: str = "",
@@ -560,7 +597,12 @@ def _modal_cadastrar_produto(
                                 "nro_onu": qp_onu.strip(), "classe_onu": qp_cls_onu.strip(),
                                 "frases_ghs": qp_ghs.strip(), "classe_9966": cls_efetiva or "Sem Informação",
                             }])], ignore_index=True)
-                        st.session_state["_t1_prods_df"] = df_cur_p
+                        st.session_state["_t1_prods_df"] = df_cur_p.reset_index(drop=True)
+                        st.session_state["_t1_prods_prev_names"] = [
+                            (str(r.get("produto") or "").strip().lower(), str(r.get("nro_onu") or "").strip())
+                            for _, r in st.session_state["_t1_prods_df"].iterrows()
+                        ]
+                        st.session_state["_t1_prods_ver"] = int(st.session_state.get("_t1_prods_ver", 0)) + 1
                     _cached_camada_config.clear()
                     st.session_state["_sigeac_toast"] = f"Produto '{qp_nome.strip()}' cadastrado no catálogo!"
                     st.rerun()
@@ -727,20 +769,18 @@ with tab1:
     parsed_key_p = f"{uploaded.name if uploaded else ''}|{parsed.get('produto_raw','')}|{parsed.get('nro_onu','')}|{parsed.get('quantidade','')}"
     if st.session_state.get("_t1_prod_seed") != parsed_key_p:
         p_raw_init = str(parsed.get("produto_raw") or "").strip()
-        p_hit_init = prods_cat_map.get(p_raw_init.lower(), {})
-        # Se encontrou no catálogo com grafia diferente de maiúsculas/minúsculas, usa o nome oficial do catálogo
-        p_nome_oficial = str(p_hit_init.get("nome_comercial") or p_raw_init).strip()
-        onu_init = str(parsed.get("nro_onu") or p_hit_init.get("nro_onu") or "").strip()
-        o_hit = onu_table.get(onu_init, {})
+        atr_init = _atributos_risco_catalogo(p_raw_init, prods_cat_map, onu_table, onu_fallback=str(parsed.get("nro_onu") or ""))
         st.session_state["_t1_prods_df"] = pd.DataFrame([{
-            "produto": p_nome_oficial,
+            "produto": atr_init["nome_oficial"],
             "quantidade": float(parsed.get("quantidade") or 0.0),
             "unidade": parsed.get("unidade", "m3") if parsed.get("unidade") in ["m3", "t", "unidade"] else "m3",
-            "nro_onu": onu_init,
-            "classe_onu": str(o_hit.get("classe_onu") or p_hit_init.get("classe_onu") or ""),
-            "frases_ghs": str(o_hit.get("frases_ghs") or p_hit_init.get("frases_ghs") or ""),
-            "classe_9966": str(p_hit_init.get("classe_9966") or p_hit_init.get("nocividade_pura") or "Sem Informação"),
+            "nro_onu": atr_init["nro_onu"],
+            "classe_onu": atr_init["classe_onu"],
+            "frases_ghs": atr_init["frases_ghs"],
+            "classe_9966": atr_init["classe_9966"],
         }])
+        st.session_state["_t1_prods_prev_names"] = [(atr_init["nome_oficial"].lower(), atr_init["nro_onu"])]
+        st.session_state["_t1_prods_ver"] = int(st.session_state.get("_t1_prods_ver", 0)) + 1
         st.session_state["_t1_prod_seed"] = parsed_key_p
 
     # Monta opções do seletor de produtos (catálogo da UF + eventual produto extraído do ZIP ainda não cadastrado)
@@ -751,13 +791,14 @@ with tab1:
     ]
     opcs_prods_select = sorted(set(nomes_prods_cat + extras_na_tabela))
 
-    st.caption("Selecione um produto já cadastrado no catálogo (ou clique em **➕** na última linha para incluir vários produtos no mesmo acidente). O motor de risco adota o **pior caso**.")
+    st.caption("Selecione um produto já cadastrado no catálogo para preencher automaticamente seus **atributos de risco** (Nº ONU, Classe ONU, GHS e Classe 9.966). Use **➕** para múltiplos produtos.")
+    ed_ver_p = int(st.session_state.get("_t1_prods_ver", 0))
     df_prods_ed = st.data_editor(
         st.session_state["_t1_prods_df"],
         num_rows="dynamic",
         use_container_width=True,
         hide_index=True,
-        key="editor_prods_t1",
+        key=f"editor_prods_t1_{ed_ver_p}",
         column_config={
             "produto": st.column_config.SelectboxColumn(
                 "Produto / Substância (Catálogo)",
@@ -771,17 +812,48 @@ with tab1:
             "frases_ghs": st.column_config.TextColumn("Frases GHS", width="medium"),
             "classe_9966": st.column_config.SelectboxColumn(
                 "Classe 9.966 / Provisória",
-                options=[
-                    "A", "B", "C", "D", "OS",
-                    "Nociva - Bioacumulativa", "Nociva - Não Bioacumulativa",
-                    "Não Nociva - Bioacumulativa", "Não Nociva - Não Bioacumulativa",
-                    "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
-                ],
+                options=_OPCS_CLASSE_9966_T1,
                 default="Sem Informação",
                 width="medium",
             ),
         },
     )
+
+    # Auto-preenche atributos de risco na tabela sempre que o usuário selecionar/trocar um produto do catálogo ou digitar um Nº ONU
+    prev_pairs = list(st.session_state.get("_t1_prods_prev_names") or [])
+    df_sync = df_prods_ed.reset_index(drop=True).copy()
+    precisa_rerun_prod = False
+
+    if len(df_sync) >= len(prev_pairs):
+        for i_row in range(len(df_sync)):
+            nm_cur = str(df_sync.at[i_row, "produto"] or "").strip()
+            on_cur = str(df_sync.at[i_row, "nro_onu"] or "").strip()
+            prev_nm, prev_on = prev_pairs[i_row] if i_row < len(prev_pairs) else ("", "")
+
+            if nm_cur and nm_cur.lower() != prev_nm:
+                atr = _atributos_risco_catalogo(nm_cur, prods_cat_map, onu_table)
+                if atr["encontrado_catalogo"]:
+                    df_sync.at[i_row, "produto"] = atr["nome_oficial"]
+                    df_sync.at[i_row, "nro_onu"] = atr["nro_onu"]
+                    df_sync.at[i_row, "classe_onu"] = atr["classe_onu"]
+                    df_sync.at[i_row, "frases_ghs"] = atr["frases_ghs"]
+                    df_sync.at[i_row, "classe_9966"] = atr["classe_9966"]
+                    precisa_rerun_prod = True
+            elif on_cur and on_cur != prev_on and on_cur in onu_table:
+                o_h = onu_table[on_cur]
+                df_sync.at[i_row, "classe_onu"] = str(o_h.get("classe_onu") or "")
+                df_sync.at[i_row, "frases_ghs"] = str(o_h.get("frases_ghs") or "")
+                precisa_rerun_prod = True
+
+    novos_pairs = [
+        (str(r.get("produto") or "").strip().lower(), str(r.get("nro_onu") or "").strip())
+        for _, r in df_sync.iterrows()
+    ]
+    st.session_state["_t1_prods_prev_names"] = novos_pairs
+    if precisa_rerun_prod:
+        st.session_state["_t1_prods_df"] = df_sync
+        st.session_state["_t1_prods_ver"] = ed_ver_p + 1
+        st.rerun()
 
     # Detecta produtos extraídos/digitados que ainda não existem no catálogo da UF e oferece abertura imediata da janela de cadastro
     prods_nao_cadastrados = []
