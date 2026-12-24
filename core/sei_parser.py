@@ -1,5 +1,6 @@
-"""Parser determinístico (v1.6) para arquivos ZIP ou PDF exportados do SEI-Ibama / SIEMA / SISO-ANP."""
+"""Parser determinístico (v1.10) para ZIP/PDF do SEI-Ibama / SIEMA (layout antigo e pós-out/2026) / SISO-ANP / P2R2."""
 
+import difflib
 import io
 import os
 import re
@@ -7,6 +8,19 @@ import unicodedata
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 from lxml import html as lhtml
+
+ESTADOS_BR_EXTENSO = (
+    "Acre|Alagoas|Amap[áa]|Amazonas|Bahia|Cear[áa]|Distrito Federal|Esp[íi]rito Santo|"
+    "Goi[áa]s|Maranh[ãa]o|Mato Grosso do Sul|Mato Grosso|Minas Gerais|Par[áa]|Para[íi]ba|"
+    "Paran[áa]|Pernambuco|Piau[íi]|Rio de Janeiro|Rio Grande do Norte|Rio Grande do Sul|"
+    "Rond[ôo]nia|Roraima|Santa Catarina|S[ãa]o Paulo|Sergipe|Tocantins"
+)
+UFS_BR_SIGLA = "AC|AL|AM|AP|BA|CE|DF|ES|GO|MA|MG|MS|MT|PA|PB|PE|PI|PR|RJ|RN|RO|RR|RS|SC|SE|SP|TO"
+
+
+def _norm_ascii(s: Any) -> str:
+    txt = unicodedata.normalize("NFKD", str(s or "")).encode("ASCII", "ignore").decode("ASCII")
+    return re.sub(r"\s+", " ", txt.lower()).strip()
 
 
 def _dms_to_decimal(deg: float, minute: float, sec: float, hemi: str = "") -> float:
@@ -37,10 +51,7 @@ def parse_coordinate(raw_str: str, is_lat: bool = True) -> Optional[float]:
 
 
 def _parse_number_smart(raw: str) -> Optional[float]:
-    """
-    Interpreta números em PT-BR ('0,00002', '1.250,50') e em inglês ('0.00002', '12.5')
-    sem destruir zeros decimais como ocorria com replace('.', '').
-    """
+    """Interpreta números PT-BR ('0,00002', '200.000', '1.250,50') e EN ('0.00002', '12.5')."""
     s = re.sub(r"[^\d\.,]", "", str(raw or "").strip())
     if not s:
         return None
@@ -55,10 +66,9 @@ def _parse_number_smart(raw: str) -> Optional[float]:
             parts = s.split(".")
             if len(parts) > 2:
                 return float("".join(parts))
-            # Um único ponto: se começa com '0.' ou parte decimal != 3 dígitos -> decimal inglês
-            if parts[0] == "0" or len(parts[1]) != 3:
-                return float(s)
-            # Ex.: '1.500' -> milhar PT-BR apenas se inteiro >= 1 e 3 dígitos exatos; mas em volume SIEMA '0.095' já caiu acima
+            # Ex.: '200.000' -> milhar PT-BR se parte inteira >= 1 e exatamente 3 dígitos decimais
+            if parts[0] != "0" and len(parts[1]) == 3 and int(parts[0]) >= 1:
+                return float("".join(parts))
             return float(s)
         return float(s)
     except Exception:
@@ -75,6 +85,8 @@ def _normalizar_unidade_qtd(qtd: Optional[float], unid_raw: str) -> Tuple[Option
         return round(qtd / 1000.0, 6), "t"
     if u in {"ton", "tonelada", "toneladas", "t"}:
         return round(qtd, 6), "t"
+    if u.startswith("unid"):
+        return round(qtd, 6), "unidade"
     if "m" in u or u == "":
         return round(qtd, 6), "m3"
     return round(qtd, 6), u
@@ -91,7 +103,10 @@ def _extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
 
 def _extract_text_from_html_bytes(html_bytes: bytes) -> str:
     try:
-        raw = html_bytes.decode("utf-8", errors="replace")
+        try:
+            raw = html_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raw = html_bytes.decode("latin-1", errors="replace")
         doc = lhtml.fromstring(raw)
         for bad in doc.xpath("//style | //script"):
             bad.drop_tree()
@@ -114,8 +129,419 @@ def _extract_processo_from_filename(filename: str) -> str:
     return ""
 
 
-def parse_sei_bundle(file_bytes: bytes, filename: str) -> Dict[str, Any]:
-    """Lê um ZIP ou PDF exportado do SEI, extrai metadados, linha do tempo e alertas de auditoria."""
+def _format_cnpj(raw: str) -> str:
+    d = re.sub(r"\D", "", raw)
+    if len(d) == 14:
+        return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
+    return raw.strip()
+
+
+def _limpar_bacia_texto(raw: str) -> str:
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    s = re.sub(r"\s+(?:Mar|Terra)$", "", s, flags=re.I).strip()
+    if re.search(r"bacia\s+de\s+campo\b", s, re.I):
+        s = re.sub(r"bacia\s+de\s+campo\b", "Bacia de Campos", s, flags=re.I)
+    return s
+
+
+def _normalizar_municipio_catalogo(cand: str, jurisdicoes_uf: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
+    """Limpa e, se houver dicionário da UF (jurisdicoes.json), corrige acentuação e pequenos typos (ex.: Fernadópolis -> Fernandópolis)."""
+    s = re.sub(r"^(?:munic[íi]pio\s+de|cidade\s+de|de|da|do|em)\s+", "", str(cand or "").strip(), flags=re.I)
+    s = re.sub(r"\s*[/,\-–]\s*(?:" + UFS_BR_SIGLA + r"|" + ESTADOS_BR_EXTENSO + r")\s*$", "", s, flags=re.I).strip(" .,-–/")
+    if not s or len(s) < 3:
+        return ""
+    if isinstance(jurisdicoes_uf, dict) and jurisdicoes_uf:
+        norm = _norm_ascii(s)
+        if norm in jurisdicoes_uf:
+            return str(jurisdicoes_uf[norm].get("municipio") or s).title()
+        # Fuzzy match conservador (cutoff 0.86) para corrigir typos como 'Fernadópolis'
+        hits = difflib.get_close_matches(norm, list(jurisdicoes_uf.keys()), n=1, cutoff=0.86)
+        if hits:
+            return str(jurisdicoes_uf[hits[0]].get("municipio") or s).title()
+    return s
+
+
+def _extrair_municipio_e_localidade(
+    text: str,
+    docs: Optional[List[Dict[str, str]]] = None,
+    jurisdicoes_uf: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, str, Optional[Dict[str, str]]]:
+    """
+    Extrai (municipio, localidade, retificacao_municipio) cobrindo:
+      1) Retificação explícita em Despacho posterior ("ocorreu, de fato, no município de X")
+      2) Novo SIEMA (pós-out/2026): "Endereço/Localização\\n<trecho> - <Município>, <Estado>"
+      3) SIEMA antigo & P2R2: "UF/Município" / "Município:"
+      4) E-mails / Despachos / Narrativa: "no município de <Nome>/UF"
+      5) Fallback p/ PDFs escaneados: pista em e-mail CETESB/OEMA (<municipio>_cetesb@sp.gov.br)
+    """
+    mun_inicial = ""
+    loc_val = ""
+    retif_mun: Optional[Dict[str, str]] = None
+
+    # Camada 1: Novo SIEMA (pós-out/2026) — Endereço/Localização
+    m_end = re.search(r"Endere[çc]o/Localiza[çc][ãa]o[ \t]*\n[ \t]*([^\n]{3,180})", text, re.I)
+    if m_end:
+        linha_end = m_end.group(1).strip()
+        # Padrão: "<trecho> - <Município>, <Estado por extenso ou UF>"
+        m_cat = re.search(
+            r"^(.*?)\s*[-–]\s*([A-ZÀ-ÿ][A-Za-zÀ-ÿ\s'\-]{2,45}?)\s*,\s*(?:" + ESTADOS_BR_EXTENSO + r"|" + UFS_BR_SIGLA + r")\b",
+            linha_end,
+            re.I,
+        )
+        if m_cat:
+            trecho = m_cat.group(1).strip(" .-–")
+            mun_inicial = _normalizar_municipio_catalogo(m_cat.group(2), jurisdicoes_uf)
+            if trecho:
+                loc_val = trecho
+        else:
+            # Padrão sem hífen: "<Município>, <Estado>" ou "<trecho> (<Município>/UF)"
+            m_cat2 = re.search(
+                r"([A-ZÀ-ÿ][A-Za-zÀ-ÿ\s'\-]{2,45}?)\s*[,/]\s*(?:" + ESTADOS_BR_EXTENSO + r"|" + UFS_BR_SIGLA + r")\b",
+                linha_end,
+                re.I,
+            )
+            if m_cat2:
+                mun_inicial = _normalizar_municipio_catalogo(m_cat2.group(1), jurisdicoes_uf)
+            if not loc_val:
+                loc_val = linha_end
+
+    # Camada 2: SIEMA antigo (UF/Município) e formulário P2R2 (Município:)
+    if not mun_inicial:
+        m_old = re.search(
+            r"(?:UF/Munic[íi]pio|Munic[íi]pio)\s*:?[ \t]*(?:(?:" + UFS_BR_SIGLA + r")\s*[/\- ]+)?([A-ZÀ-ÿ][A-Za-zÀ-ÿ '\-]{2,40}?)(?:/(?:" + UFS_BR_SIGLA + r")|\n|Endere[çc]o|Coordenadas|Lat|CNPJ|$)",
+            text,
+            re.I,
+        )
+        if m_old:
+            cand = m_old.group(1).strip()
+            if not re.search(r"^(?:n[ãa]o informado|que ocorre|onde|em que)", cand, re.I):
+                mun_inicial = _normalizar_municipio_catalogo(cand, jurisdicoes_uf)
+
+    # Camada 3: Narrativa / E-mail ("no município de Fernandópolis/SP")
+    if not mun_inicial:
+        for m_nar in re.finditer(
+            r"munic[íi]pio de\s+([A-ZÀ-ÿ][A-Za-zÀ-ÿ '\-]{2,40}?)(?:/(?:" + UFS_BR_SIGLA + r")|,|\.|\n|\s+e\s+)",
+            text,
+            re.I,
+        ):
+            cand = _normalizar_municipio_catalogo(m_nar.group(1), jurisdicoes_uf)
+            if cand:
+                mun_inicial = cand
+                break
+
+    # Camada 4: Fallback para PDFs escaneados sem texto — pista em e-mail CETESB/OEMA validado em jurisdicoes.json
+    if not mun_inicial and isinstance(jurisdicoes_uf, dict) and jurisdicoes_uf:
+        for m_em in re.finditer(r"\b([a-z]{4,25})(?:_cetesb|@cetesbnet)", text, re.I):
+            tok = _norm_ascii(m_em.group(1))
+            if tok in jurisdicoes_uf:
+                mun_inicial = str(jurisdicoes_uf[tok].get("municipio") or tok).title()
+                break
+
+    # Camada 5: Retificação explícita em Despachos posteriores (ex.: UT Caraguatatuba corrigindo Angra dos Reis -> São Sebastião)
+    mun_final = mun_inicial
+    for d in (docs or []):
+        arq = str(d.get("arquivo") or "").lower()
+        txt_d = str(d.get("texto") or "")
+        if not txt_d or not any(k in arq for k in ("despacho", "informacao", "laudo", "relatorio")):
+            continue
+        m_ret = re.search(
+            r"(?:ocorreu,?\s+de\s+fato,?\s+no\s+munic[íi]pio\s+de|localiza[çc][ãa]o\s+correta[^.\n]{0,30}munic[íi]pio\s+de|"
+            r"retifica[çc][ãa]o[^.\n]{0,60}para\s+(?:o\s+munic[íi]pio\s+de\s+)?)\s*([A-ZÀ-ÿ][A-Za-zÀ-ÿ '\-]{2,40}?)(?:/(?:" + UFS_BR_SIGLA + r")|,|\.|\n)",
+            txt_d,
+            re.I,
+        )
+        if m_ret:
+            mun_corr = _normalizar_municipio_catalogo(m_ret.group(1), jurisdicoes_uf)
+            if mun_corr and _norm_ascii(mun_corr) != _norm_ascii(mun_inicial):
+                retif_mun = {
+                    "de": mun_inicial or "(não identificado)",
+                    "para": mun_corr,
+                    "doc_sei": d.get("sei") or d.get("arquivo", ""),
+                }
+                mun_final = mun_corr
+
+    # Localidade complementar caso não tenha vindo do Endereço/Localização
+    if not loc_val:
+        m_loc = re.search(r"(Km\s*(?:Ferrovi[áa]rio\s*)?\d+\s*\+\s*\d+[^\n\)]{0,30}|Endere[çc]o\s*:?\s*\d+\+\d+[^\n]{0,30})", text, re.I)
+        if m_loc:
+            loc_val = m_loc.group(1).replace("Endereço:", "").strip(" )")
+
+    return mun_final, loc_val, retif_mun
+
+
+def _detectar_explosao_incendio(docs: List[Dict[str, str]], full_text: str) -> bool:
+    """
+    Detecta explosão/incêndio real nos autos evitando falsos positivos em:
+    - FDS / FISPQ ("Medidas de combate a incêndio", "Perigo de explosão")
+    - Rótulo em branco do formulário P2R2 ("Explosão/ incêndio" sem marcação ✓/✔/☑)
+    - Roteiros/checklists de vistoria ("risco de incêndio", "que não gere faísca")
+    - Frases de negação ("não houve incêndio", "sem incêndio/explosão")
+    """
+    for d in (docs or []):
+        arq = str(d.get("arquivo") or "").lower()
+        txt = str(d.get("texto") or "")
+        if not txt or any(k in arq for k in ("fds", "fispq")):
+            continue
+        if re.search(r"Consequ[êe]ncias do Acidente[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
+            return True
+        if re.search(r"Relat[óo]rio\s+Comunicado\s*#\d+[\s\S]{0,80}\bV[áa]lida\b[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
+            return True
+        if re.search(r"(?:Explos[aã]o\s*/\s*inc[eê]ndio[ \t]*[✓✔☑]|[✓✔☑][ \t]*Explos[aã]o\s*/\s*inc[eê]ndio)", txt, re.I):
+            return True
+
+    partes_validas = []
+    if docs:
+        for d in docs:
+            arq = str(d.get("arquivo") or "").lower()
+            txt = str(d.get("texto") or "")
+            if not txt:
+                continue
+            if any(k in arq for k in ("fds", "fispq", "check_list", "checklist", "roteiro_de_inspecao")):
+                continue
+            if re.search(r"medidas de combate a inc[eê]ndio|ficha com dados de seguran[çc]a|ficha de informa[çc][õo]es de seguran[çc]a", txt, re.I):
+                continue
+            txt_clean = re.sub(r"Desastre natural\s+Explos[aã]o/\s*inc[eê]ndio\s+Mortandade de peixes", " ", txt, flags=re.I)
+            partes_validas.append(txt_clean)
+        texto_busca = "\n".join(partes_validas)
+    else:
+        texto_busca = full_text or ""
+
+    if not texto_busca.strip():
+        return False
+
+    texto_busca = re.sub(
+        r"(?:risco\s+de\s+inc[eê]ndio|combate\s+a\s+inc[eê]ndio|preven[çc][ãa]o\s+de\s+inc[eê]ndio|perigo\s+de\s+explos[aã]o|"
+        r"n[ãa]o\s+houve\s+(?:inc[eê]ndio|explos[aã]o)|sem\s+(?:inc[eê]ndio|explos[aã]o|ind[íi]cios?\s+de\s+inc[eê]ndio)|"
+        r"aus[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|caso\s+de\s+inc[eê]ndio|em\s+casos?\s+de\s+inc[eê]ndio)",
+        " ",
+        texto_busca,
+        flags=re.I,
+    )
+
+    return bool(re.search(
+        r"(?:houve\s+(?:inc[eê]ndio|explos[aã]o)|princ[íi]pio\s+de\s+inc[eê]ndio|pegou\s+fogo|em\s+chamas|"
+        r"ocorr[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|inc[eê]ndio\s+(?:na|no|em|de|durante|atingiu|controlado|extinto|debelado)|"
+        r"explos[aã]o\s+(?:na|no|em|de|do|da|durante))",
+        texto_busca,
+        re.I,
+    ))
+
+
+def _data_br_para_iso(dt_br: str) -> str:
+    m = re.match(r"^(\d{2})/(\d{2})/(\d{2,4})$", str(dt_br or "").strip())
+    if not m:
+        return ""
+    y = ("20" + m.group(3)) if len(m.group(3)) == 2 else m.group(3)
+    return f"{y}-{m.group(2)}-{m.group(1)}"
+
+
+def analisar_evolucao_processo(docs: List[Dict[str, str]], meta: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Analisa a linha do tempo real dos autos para:
+      - Extrair números SEI e datas de 1ª Diligência, Relatório da Empresa, Vistoria e Análise Final
+      - Identificar o último despacho/movimentação (ex.: retorno de Unidade Técnica do interior)
+      - Detectar retificações (município, ausência de vazamento)
+      - Sugerir próximos encaminhamentos práticos para o NUPAEM
+    """
+    ev: Dict[str, Any] = {
+        "sei_1a_diligencia": "",
+        "data_1a_diligencia": "",
+        "sei_relatorio_empresa": "",
+        "data_relatorio_recebido": "",
+        "sei_vistoria": "",
+        "sei_doc_final": "",
+        "data_doc_final": "",
+        "tipo_doc_final": "",
+        "ultimo_tramite": {},
+        "retificacoes": [],
+        "proximos_encaminhamentos": [],
+        "estado_sugerido": "",
+    }
+
+    if meta.get("retificacao_municipio"):
+        rm = meta["retificacao_municipio"]
+        ev["retificacoes"].append(
+            f"Município retificado nos autos (SEI {rm['doc_sei']}): **{rm['de']}** → **{rm['para']}**."
+        )
+
+    sem_vazamento_retif = False
+    pediu_retif_ceneac = False
+    sugeriu_encerramento = False
+    retorno_ut_para_nupaem = False
+    ut_origem_retorno = ""
+    enviado_para_ut = ""
+    doc_conclusivo_ut = ""
+
+    for d in (docs or []):
+        arq = str(d.get("arquivo") or "")
+        arq_l = arq.lower()
+        sei = str(d.get("sei") or "")
+        dt_iso = _data_br_para_iso(d.get("data", ""))
+        txt = str(d.get("texto") or "")
+
+        # 1ª Diligência (e-mail SEI expedido em .html de solicitação de relatório ou envio à CETESB/OEMA)
+        if not ev["sei_1a_diligencia"] and "e_mail" in arq_l and arq_l.endswith((".html", ".htm")) and (
+            re.search(r"solicita[çc][ãa]o\s+d[eo]\s+relat[óo]rio|por\s+compet[êe]ncia.*cetesb|solicitamos.*relat[óo]rio", txt, re.I)
+            or re.search(r"cetesb|rumolog|portoss|bravaenergia", txt, re.I)
+        ):
+            if not re.search(r"coord\.meioambiente@antt|sufer@antt|comunicado_de_acidente_ambiental", arq_l + " " + txt[:400], re.I):
+                ev["sei_1a_diligencia"] = sei
+                ev["data_1a_diligencia"] = dt_iso
+
+        # Relatório de Vistoria
+        if not ev["sei_vistoria"] and re.search(r"relatorio_de_vistoria|vistoria", arq_l):
+            ev["sei_vistoria"] = sei
+
+        # Relatório da Empresa
+        if not ev["sei_relatorio_empresa"] and (
+            re.search(r"relatorio_de_atendimento|relatorio_tecnico|\b\d+_relatorio\.pdf$", arq_l)
+        ):
+            ev["sei_relatorio_empresa"] = sei
+            ev["data_relatorio_recebido"] = dt_iso
+
+        # Documento de Análise Final (Informação Técnica, Laudo Técnico)
+        if re.search(r"informacao_tecnica|laudo_tecnico|laudo_de_constatacao|parecer", arq_l):
+            ev["sei_doc_final"] = sei
+            ev["data_doc_final"] = dt_iso
+            ev["tipo_doc_final"] = "Informação Técnica" if "informacao" in arq_l else ("Laudo Técnico" if "laudo" in arq_l else "Parecer")
+
+        # Retificação de ausência de vazamento (Despacho NUPAEM/UT/CENEAC)
+        if "despacho" in arq_l and re.search(r"retificar\s+o\s+comunicado\s+do\s+siema|n[ãa]o\s+houve\s+vazamento", txt, re.I):
+            if re.search(r"n[ãa]o\s+houve\s+vazamento", txt, re.I):
+                sem_vazamento_retif = True
+                ev["retificacoes"].append(f"Despacho SEI {sei} informa **ausência de vazamento** (revisar quantidade para `0` e ambiente para `Nenhum`).")
+
+        # Rastreia despachos para identificar o último trâmite
+        if "despacho" in arq_l:
+            m_de = re.search(r"Despacho\s+n[º°]?\s*\d+/\d{4}-([^\n]+)", txt, re.I)
+            m_para = re.search(r"[ÀA]/Ao\s+([^\n]+)", txt, re.I)
+            de_unid = m_de.group(1).strip() if m_de else ""
+            para_unid = m_para.group(1).strip() if m_para else ""
+            ev["ultimo_tramite"] = {
+                "sei": sei,
+                "data": d.get("data", ""),
+                "de": de_unid,
+                "para": para_unid,
+                "arquivo": arq,
+            }
+            if re.search(r"Nupaem", de_unid, re.I) and re.search(r"UT-[A-ZÀ-ÿ]", para_unid, re.I):
+                enviado_para_ut = para_unid
+            if re.search(r"UT-", de_unid, re.I) and re.search(r"NUPAEM|EQUIPE T[ÉE]CNICA DE PREVEN", para_unid, re.I):
+                retorno_ut_para_nupaem = True
+                ut_origem_retorno = de_unid
+                if re.search(r"encerramento|n[ãa]o\s+se\s+vislumbram|aus[êe]ncia\s+de\s+elementos|auto\s+de\s+infra[çc][ãa]o", txt, re.I):
+                    sugeriu_encerramento = True
+                    doc_conclusivo_ut = sei
+                    if not ev["sei_doc_final"]:
+                        ev["sei_doc_final"] = sei
+                        ev["data_doc_final"] = dt_iso
+                        ev["tipo_doc_final"] = "Despacho"
+                if re.search(r"retifica[çc][ãa]o.*ceneac|encaminhamento\s+ao\s+ceneac\s+para\s+retifica", txt, re.I):
+                    pediu_retif_ceneac = True
+
+    # Deduplica retificações
+    ev["retificacoes"] = list(dict.fromkeys(ev["retificacoes"]))
+
+    # Monta sugestões de próximos encaminhamentos e estado sugerido
+    ult = ev["ultimo_tramite"]
+    if retorno_ut_para_nupaem and sugeriu_encerramento:
+        if pediu_retif_ceneac or meta.get("retificacao_municipio"):
+            ev["proximos_encaminhamentos"].append(
+                f"📨 Processo retornou da **{ut_origem_retorno}** (Despacho SEI `{doc_conclusivo_ut}`): gerar **Despacho M16a à CENEAC** solicitando **retificação da localidade no SIEMA e encerramento** da ocorrência."
+            )
+        else:
+            ev["proximos_encaminhamentos"].append(
+                f"🏁 Processo retornou da **{ut_origem_retorno}** com manifestação conclusiva (SEI `{doc_conclusivo_ut}`): gerar **Despacho M16a à CENEAC** para encerramento e arquivar."
+            )
+        ev["estado_sugerido"] = "4.Instruído"
+    elif ev["sei_doc_final"]:
+        ev["proximos_encaminhamentos"].append(
+            f"📄 Análise final identificada (**{ev['tipo_doc_final']}** SEI `{ev['sei_doc_final']}`): conferir se há pendência de ofício/auto e encaminhar para encerramento (M16a) e arquivamento."
+        )
+        ev["estado_sugerido"] = "4.Instruído"
+    elif ult and re.search(r"Ceneac|Secoate", ult.get("de", ""), re.I) and re.search(r"UT-", ult.get("para", ""), re.I):
+        ev["proximos_encaminhamentos"].append(
+            f"🔄 CENEAC devolveu o processo à **{ult['para']}** (Despacho SEI `{ult['sei']}`): acompanhar manifestação conclusiva da UT"
+            + (f" (Vistoria SEI `{ev['sei_vistoria']}` já registrada)." if ev["sei_vistoria"] else ".")
+        )
+        ev["estado_sugerido"] = "3.Relatório Recebido" if ev["sei_relatorio_empresa"] else "2.Investigação Iniciada"
+    elif ev["sei_relatorio_empresa"]:
+        ev["proximos_encaminhamentos"].append(
+            f"📥 Relatório da empresa protocolado (SEI `{ev['sei_relatorio_empresa']}`): analisar adequação da resposta e emitir Informação Técnica (M13) ou Laudo."
+        )
+        ev["estado_sugerido"] = "3.Relatório Recebido"
+    elif ev["sei_1a_diligencia"]:
+        destino_txt = f" e acompanhar investigação na **{enviado_para_ut}**" if enviado_para_ut else ""
+        ev["proximos_encaminhamentos"].append(
+            f"⏳ 1ª diligência já expedida (E-mail SEI `{ev['sei_1a_diligencia']}`): registrar andamento, monitorar prazo de 30 dias{destino_txt}."
+        )
+        ev["estado_sugerido"] = "2.Investigação Iniciada"
+    else:
+        ev["proximos_encaminhamentos"].append(
+            "🆕 Processo em triagem inicial: expedir 1ª diligência (E-mail SEI) e encaminhar à UT competente (Despacho M09) ou iniciar análise direta."
+        )
+        ev["estado_sugerido"] = "1.Investigação Não Iniciada"
+
+    if sem_vazamento_retif:
+        ev["proximos_encaminhamentos"].append(
+            "✏️ Conferir se o volume na base deve ser zerado (`0`) e o ambiente ajustado para `Nenhum` conforme despacho de retificação."
+        )
+
+    return ev
+
+
+def comparar_com_registro_existente(meta: Dict[str, Any], registro_base: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Compara os dados extraídos do ZIP atualizado com o registro já salvo na base, listando divergências e novos docs SEI."""
+    ev = meta.get("evolucao") or {}
+    pares = [
+        ("municipio", "Município", meta.get("municipio", "")),
+        ("localidade", "Localidade", meta.get("localidade", "")),
+        ("origem", "Origem", meta.get("origem", "")),
+        ("empresa", "Empresa", meta.get("empresa", "")),
+        ("produto_harmonizado", "Produto", meta.get("produto_raw", "")),
+        ("quantidade", "Quantidade", meta.get("quantidade")),
+        ("unidade", "Unidade", meta.get("unidade", "")),
+        ("ambiente_sensivel", "Ambiente Sensível", meta.get("ambiente_sensivel", "")),
+        ("sei_1a_diligencia", "Doc. SEI 1ª Diligência", ev.get("sei_1a_diligencia", "")),
+        ("data_1a_diligencia", "Data 1ª Diligência", ev.get("data_1a_diligencia", "")),
+        ("sei_relatorio_empresa", "Relatório da Empresa (SEI)", ev.get("sei_relatorio_empresa", "")),
+        ("data_relatorio_recebido", "Data Relatório Recebido", ev.get("data_relatorio_recebido", "")),
+        ("sei_vistoria", "Relatório de Vistoria (SEI)", ev.get("sei_vistoria", "")),
+        ("sei_doc_final", "Doc. Análise Final (SEI)", ev.get("sei_doc_final", "")),
+        ("data_doc_final", "Data Doc. Final", ev.get("data_doc_final", "")),
+        ("tipo_doc_final", "Tipo Doc. Final", ev.get("tipo_doc_final", "")),
+    ]
+    diffs: List[Dict[str, Any]] = []
+    for campo, rotulo, val_novo in pares:
+        if val_novo is None or str(val_novo).strip() == "":
+            continue
+        val_ant = registro_base.get(campo)
+        ant_str = "" if (val_ant is None or str(val_ant).strip().lower() in {"nan", "none"}) else str(val_ant).strip()
+        novo_str = str(val_novo).strip()
+        if campo == "quantidade":
+            try:
+                if ant_str and abs(float(ant_str) - float(novo_str)) < 1e-6:
+                    continue
+            except Exception:
+                pass
+        elif _norm_ascii(ant_str) == _norm_ascii(novo_str):
+            continue
+        diffs.append({
+            "campo": campo,
+            "rotulo": rotulo,
+            "valor_base": ant_str or "(vazio)",
+            "valor_autos": novo_str,
+            "tipo": "Novo dado" if not ant_str else "Alteração",
+        })
+    return diffs
+
+
+def parse_sei_bundle(
+    file_bytes: bytes,
+    filename: str,
+    jurisdicoes_uf: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Lê um ZIP ou PDF exportado do SEI, extrai metadados, linha do tempo, evolução e alertas."""
     docs: List[Dict[str, str]] = []
     full_text_parts: List[str] = []
 
@@ -161,103 +587,24 @@ def parse_sei_bundle(file_bytes: bytes, filename: str) -> Dict[str, Any]:
         full_text_parts.append(txt)
 
     full_text = "\n".join(full_text_parts)
-    meta = extract_metadata_from_text(full_text, filename=filename, docs=docs)
+    meta = extract_metadata_from_text(full_text, filename=filename, docs=docs, jurisdicoes_uf=jurisdicoes_uf)
     meta["historico"] = [{"data": d["data"] or "-", "sei": d["sei"] or "-", "descricao": d["descricao"]} for d in docs]
+    meta["evolucao"] = analisar_evolucao_processo(docs, meta)
     meta["alertas_auditoria"] = run_audit_checks(full_text, meta)
     meta["texto_bruto_resumo"] = full_text[:12000]
     return meta
 
 
-def _format_cnpj(raw: str) -> str:
-    d = re.sub(r"\D", "", raw)
-    if len(d) == 14:
-        return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
-    return raw.strip()
-
-
-def _limpar_bacia_texto(raw: str) -> str:
-    s = re.sub(r"\s+", " ", str(raw or "")).strip()
-    s = re.sub(r"\s+(?:Mar|Terra)$", "", s, flags=re.I).strip()
-    if re.search(r"bacia\s+de\s+campo\b", s, re.I):
-        s = re.sub(r"bacia\s+de\s+campo\b", "Bacia de Campos", s, flags=re.I)
-    return s
-
-
-
-def _detectar_explosao_incendio(docs: List[Dict[str, str]], full_text: str) -> bool:
-    """
-    Detecta explosão/incêndio real nos autos evitando falsos positivos em:
-    - FDS / FISPQ ("Medidas de combate a incêndio", "Perigo de explosão")
-    - Rótulo em branco do formulário P2R2 ("Explosão/ incêndio" sem marcação ✓/✔/☑)
-    - Roteiros/checklists de vistoria ("risco de incêndio", "que não gere faísca")
-    - Frases de negação ("não houve incêndio", "sem incêndio/explosão")
-    """
-    # 1) Campos estruturados oficiais (SIEMA e P2R2 marcado) em qualquer documento não-FDS
-    for d in (docs or []):
-        arq = str(d.get("arquivo") or "").lower()
-        txt = str(d.get("texto") or "")
-        if not txt:
-            continue
-        if any(k in arq for k in ("fds", "fispq")):
-            continue
-        # SIEMA: cabeçalho ou Consequências do Acidente
-        if re.search(r"Consequ[êe]ncias do Acidente[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
-            return True
-        if re.search(r"Relat[óo]rio\s+Comunicado\s*#\d+[\s\S]{0,80}\bV[áa]lida\b[ \t]*\n[ \t]*[^\n]*(?:explos[aã]o|inc[eê]ndio)", txt, re.I):
-            return True
-        # P2R2: caixa efetivamente marcada com ✓, ✔ ou ☑
-        if re.search(r"(?:Explos[aã]o\s*/\s*inc[eê]ndio[ \t]*[✓✔☑]|[✓✔☑][ \t]*Explos[aã]o\s*/\s*inc[eê]ndio)", txt, re.I):
-            return True
-
-    # 2) Narrativa afirmativa fora de FDS/FISPQ, checklists e formulários P2R2 em branco
-    partes_validas = []
-    if docs:
-        for d in docs:
-            arq = str(d.get("arquivo") or "").lower()
-            txt = str(d.get("texto") or "")
-            if not txt:
-                continue
-            if any(k in arq for k in ("fds", "fispq", "check_list", "checklist", "roteiro_de_inspecao")):
-                continue
-            if re.search(r"medidas de combate a inc[eê]ndio|ficha com dados de seguran[çc]a|ficha de informa[çc][õo]es de seguran[çc]a", txt, re.I):
-                continue
-            # Remove rótulo padrão do formulário P2R2 (sem check)
-            txt_clean = re.sub(r"Desastre natural\s+Explos[aã]o/\s*inc[eê]ndio\s+Mortandade de peixes", " ", txt, flags=re.I)
-            partes_validas.append(txt_clean)
-        texto_busca = "\n".join(partes_validas)
-    else:
-        texto_busca = full_text or ""
-
-    if not texto_busca.strip():
-        return False
-
-    # Remove expressões de prevenção / risco potencial / negação
-    texto_busca = re.sub(
-        r"(?:risco\s+de\s+inc[eê]ndio|combate\s+a\s+inc[eê]ndio|preven[çc][ãa]o\s+de\s+inc[eê]ndio|perigo\s+de\s+explos[aã]o|"
-        r"n[ãa]o\s+houve\s+(?:inc[eê]ndio|explos[aã]o)|sem\s+(?:inc[eê]ndio|explos[aã]o|ind[íi]cios?\s+de\s+inc[eê]ndio)|"
-        r"aus[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|caso\s+de\s+inc[eê]ndio|em\s+casos?\s+de\s+inc[eê]ndio)",
-        " ",
-        texto_busca,
-        flags=re.I,
-    )
-
-    if re.search(
-        r"(?:houve\s+(?:inc[eê]ndio|explos[aã]o)|princ[íi]pio\s+de\s+inc[eê]ndio|pegou\s+fogo|em\s+chamas|"
-        r"ocorr[êe]ncia\s+de\s+(?:inc[eê]ndio|explos[aã]o)|inc[eê]ndio\s+(?:na|no|em|de|durante|atingiu|controlado|extinto|debelado)|"
-        r"explos[aã]o\s+(?:na|no|em|de|do|da|durante))",
-        texto_busca,
-        re.I,
-    ):
-        return True
-
-    return False
-
-
-def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
-    """Extração determinística (Regex v1.6) priorizando campos oficiais do SEI, SIEMA e SISO-ANP."""
+def extract_metadata_from_text(
+    text: str,
+    filename: str = "",
+    docs: Optional[List[Dict[str, str]]] = None,
+    jurisdicoes_uf: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Extração determinística (Regex v1.10) cobrindo SIEMA antigo, SIEMA pós-out/2026, P2R2 e SISO-ANP."""
     out: Dict[str, Any] = {}
 
-    # 1. Processo SEI: 1º nome do arquivo ZIP/PDF -> 2º cabeçalho de Despacho/Referência SEI -> 3º fallback sem LO/Parecer
+    # 1. Processo SEI
     proc_sei = _extract_processo_from_filename(filename)
     if not proc_sei:
         m_ref = re.search(r"(?:Refer[êe]ncia:\s*Processo\s*n[º°]?|Processo\s*n[º°])\s*:?\s*(\d{5}\.\d{6}/\d{4}-\d{2})", text, re.I)
@@ -276,7 +623,7 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
     out["processo_sei"] = proc_sei
 
     # 2. SIEMA e Validação
-    m = re.search(r"(?:Relat[óo]rio\s+Comunicado\s*#|N[úu]mero de registro|Registro\s*\(?Siema\)?\s*n[º°]?|SIEMA\s*(?:n[º°]?|sob\s*n[º°]?|#)?)\s*:?\s*(\d{8,14})", text, re.I)
+    m = re.search(r"(?:Relat[óo]rio\s+Comunicado\s*#|N[úu]mero de registro|Registro\s*\(?Siema\)?\s*(?:sob\s*o\s*)?n[º°]?|SIEMA\s*(?:n[º°]?|sob\s*o?\s*n[º°]?|#)?)\s*:?\s*\(?(\d{8,14})\)?", text, re.I)
     out["nro_siema"] = m.group(1) if m else ""
 
     if re.search(r"não houve validação|Não Validado|☐\s*Validado", text, re.I):
@@ -325,32 +672,26 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
     else:
         out["data_incidente"] = ""
 
-    # 6. Município / Instalação / Campo / Localidade
-    m = re.search(r"(?:UF/Município|Município)\s*:?\s*(?:[A-Z]{2}\s+)?([A-ZÀ-ÿ][A-Za-zÀ-ÿ\s'\-]{2,35}?)(?:/[A-Z]{2}|\n|Endereço|Lat|CNPJ)", text, re.I)
-    if not m:
-        m = re.search(r"município de\s+([A-ZÀ-ÿ][A-Za-zÀ-ÿ\s'\-]{2,35}?)(?:/[A-Z]{2}|,|\.)", text, re.I)
-    mun_raw = (m.group(1).strip() if m else "")
-    mun_raw = re.sub(r"^(?:de|da|do|em)\s+", "", mun_raw, flags=re.I).strip()
-    out["municipio"] = mun_raw
+    # 6. Município, Localidade, Instalação e Campo (com suporte a SIEMA antigo + novo + P2R2 + retificações)
+    mun_val, loc_val, retif_mun = _extrair_municipio_e_localidade(text, docs=docs, jurisdicoes_uf=jurisdicoes_uf)
+    out["municipio"] = mun_val
+    out["retificacao_municipio"] = retif_mun
 
     m_inst = re.search(r"(?:Nome da Embarca[çc][ãa]o/Instala[çc][ãa]o|Nome da plataforma/navio/embarca[çc][ãa]o)\s*:?\s*\n?\s*([^\n]{2,60})", text, re.I)
     out["instalacao"] = m_inst.group(1).strip() if m_inst else ""
 
     m_campo = re.search(r"(?:Campo Explorat[óo]rio[ \t]*\n[ \t]*([^\n]{2,50})|(Campo de [A-ZÀ-ÿ][A-Za-zÀ-ÿ \-]{2,40}))", text, re.I)
-    campo_val = ""
-    if m_campo:
-        campo_val = (m_campo.group(1) or m_campo.group(2) or "").strip()
+    campo_val = (m_campo.group(1) or m_campo.group(2) or "").strip() if m_campo else ""
     out["campo_bloco"] = campo_val
 
-    m_loc = re.search(r"(Km\s*\d+\s*\+\s*\d+[^\n]{0,30}|Endereço\s*:?\s*\d+\+\d+[^\n]{0,30})", text, re.I)
-    if m_loc:
-        out["localidade"] = m_loc.group(1).replace("Endereço:", "").strip()
+    if loc_val:
+        out["localidade"] = loc_val
     elif out["instalacao"] or campo_val:
         out["localidade"] = " - ".join(x for x in [out["instalacao"], campo_val] if x)
     else:
         out["localidade"] = ""
 
-    # 7. Bacia Sedimentar (SIEMA explícito -> menção no texto)
+    # 7. Bacia Sedimentar
     bacia_val = ""
     m_bac_siema = re.search(r"Bacia Sedimentar\s*\n\s*([^\n]{3,60})", text, re.I)
     if m_bac_siema:
@@ -388,7 +729,7 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
     out["lat_dec"] = lat_val
     out["lon_dec"] = lon_val
 
-    # 9. Origem do Acidente (prioriza campo SIEMA)
+    # 9. Origem do Acidente
     m_orig_siema = re.search(r"(?:Identifica[çc][ãa]o da origem do acidente|Origem do Acidente)\s*\n\s*([^\n]{3,40})", text, re.I)
     orig_val = ""
     if m_orig_siema:
@@ -413,30 +754,32 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
 
     # 10. Sinais operacionais
     out["sinal_exsudacao"] = bool(re.search(r"solo marinho|leito oce[aâ]nico|abaixo da bap|anular do po[çc]o|exsuda[çc][aã]o", text, re.I))
-    out["sinal_mancha_orfa"] = bool(re.search(r"mancha [oó]rf[aã]|fei[çc][aã]o suspeita|origem desconhecida", text, re.I))
+    out["sinal_mancha_orfa"] = bool(re.search(r"mancha [oó]rf[aã]|fei[çc][aã]o suspeita|origem desconhecida|fei[çc][aã]o oleosa de origem desconhecida", text, re.I))
     out["sinal_fauna_oleada"] = bool(re.search(r"fauna oleada|fingerprint|pmp-bs.*olead", text, re.I))
-    out["sinal_vandalismo"] = bool(re.search(r"vandalismo|furto de carga|trepana[çc][aã]o", text, re.I))
+    out["sinal_vandalismo"] = bool(re.search(r"vandalismo|furto de carga|trepana[çc][aã]o|a[çc][õo]es de terceiros", text, re.I))
     out["sinal_agua_oleosa"] = bool(re.search(r"[aá]gua oleosa", text, re.I))
     out["sinal_explosao_incendio"] = _detectar_explosao_incendio(docs or [], text)
 
-    # 11. ONU, Produto(s) e Quantidade (com parser numérico smart)
-    m = re.search(r"(?:N[º°]?\s*ONU|ONU)\s*:?\s*(\d{4})\b", text, re.I)
+    # 11. ONU, Produto(s) e Quantidade (suporta multilinha e 'unid' no SIEMA novo)
+    m = re.search(r"(?:N[º°]?\s*(?:da\s*)?ONU|ONU)\s*:?\s*(\d{4})\b", text, re.I)
     out["nro_onu"] = m.group(1) if m else ""
 
     prod_raw = ""
     qtd_val: Optional[float] = None
     unid_val = "m3"
 
-    # 11a. Bloco SIEMA: "Produto(s) não classificado(s) envolvido(s)\nÓleo Diesel 0.00002m³ sim paralisada"
+    # 11a. Bloco SIEMA: Produto(s) classificado(s) ou não classificado(s) (suporta quebra de linha no nome e 'unid')
     m_p_siema = re.search(
-        r"Produto\(s\)(?:\s+n[ãa]o)?\s+classificado\(s\)\s+envolvido\(s\)\s*\n\s*([^\n]+?)\s+([\d\.,]+)\s*(m³|m3|litros?|l|toneladas?|ton|t|kg)\b",
+        r"Produto\(s\)(?:\s+perigoso\(s\)|\s+n[ãa]o)?\s+classificado\(s\)(?:\s+na\s+lista\s+ONU)?\s+envolvido\(s\)\s*\n\s*([\s\S]{2,140}?)\s+(?:(\d{4})\s+)?([\d\.,]+)\s*(m³|m3|litros?|l|toneladas?|ton|t|kg|unid(?:ades?)?)\b",
         text, re.I,
     )
     if m_p_siema:
-        prod_raw = m_p_siema.group(1).strip()
-        qtd_val, unid_val = _normalizar_unidade_qtd(_parse_number_smart(m_p_siema.group(2)), m_p_siema.group(3))
+        prod_raw = re.sub(r"\s+", " ", m_p_siema.group(1)).strip()
+        if m_p_siema.group(2) and not out["nro_onu"]:
+            out["nro_onu"] = m_p_siema.group(2).strip()
+        qtd_val, unid_val = _normalizar_unidade_qtd(_parse_number_smart(m_p_siema.group(3)), m_p_siema.group(4))
 
-    # 11b. Tabela SISO-ANP: "# Substância Volume descarregado (m³)\n1 Óleo Diesel 0,00002"
+    # 11b. Tabela SISO-ANP
     if not prod_raw:
         m_p_siso = re.search(
             r"#\s*Subst[aâ]ncia\s+Volume\s+descarregado\s*\(([^)]+)\)\s*\n\s*\d+\s+([^\n]+?)\s+([\d\.,]+)\b",
@@ -446,7 +789,7 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
             prod_raw = m_p_siso.group(2).strip()
             qtd_val, unid_val = _normalizar_unidade_qtd(_parse_number_smart(m_p_siso.group(3)), m_p_siso.group(1))
 
-    # 11c. E-mail empresa: "Substância e volume descarregado (m³): Óleo Diesel 0,00002"
+    # 11c. E-mail empresa
     if not prod_raw:
         m_p_mail = re.search(
             r"Subst[aâ]ncia\s+e\s+volume\s+descarregado\s*\(([^)]+)\)\s*:?\s*([^\n]+?)\s+([\d\.,]+)\b",
@@ -456,7 +799,7 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
             prod_raw = m_p_mail.group(2).strip()
             qtd_val, unid_val = _normalizar_unidade_qtd(_parse_number_smart(m_p_mail.group(3)), m_p_mail.group(1))
 
-    # 11d. Fallback "Substância: ..." ignorando cabeçalhos como "descarregada e/ou produtos envolvidos"
+    # 11d. Fallback "Substância: ..."
     if not prod_raw:
         for m_sub in re.finditer(r"Subst[aâ]ncia\s*:\s*([^,\n]+?)(?:,\s*Qtd\.?\s*:?\s*([\d\.,]+)\s*,?\s*Unidade\s*:?\s*([A-Za-z³3]+)|\n|$)", text, re.I):
             cand = m_sub.group(1).strip()
@@ -487,13 +830,13 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
     else:
         out["licenciamento"] = "Federal"
 
-    # 13. Ambiente Sensível (1º campo SIEMA -> 2º fallback sem confundir "Rio de Janeiro")
+    # 13. Ambiente Sensível
     amb_val = ""
     m_amb_siema = re.search(r"Ocorr[êe]ncias e/ou Ambientes Atingidos\s*\n\s*([^\n]{2,50})", text, re.I)
     if m_amb_siema:
         a_cand = m_amb_siema.group(1).strip()
         if a_cand.lower() not in {"não informado", "nao informado"}:
-            amb_val = a_cand
+            amb_val = "Solo" if _norm_ascii(a_cand) == "faixa de dominio" else a_cand
     if not amb_val:
         txt_sem_cidades = re.sub(
             r"\b(?:Rio de Janeiro|Rio Grande(?:\s+do\s+(?:Sul|Norte))?|Rio Claro|Rio Preto|Entre Rios|Rio Branco|Rio Verde)\b",
@@ -505,7 +848,7 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
             amb_val = "Rio/córrego"
         elif re.search(r"\bmar\b|oce[aâ]nico|bacia de (?:santos|campos)", txt_sem_cidades, re.I):
             amb_val = "Mar"
-        elif re.search(r"\bsolo\b|via permanente|lastro", txt_sem_cidades, re.I):
+        elif re.search(r"\bsolo\b|via permanente|lastro|faixa de dom[íi]nio", txt_sem_cidades, re.I):
             amb_val = "Solo"
         else:
             amb_val = "Nenhum"
@@ -521,6 +864,10 @@ def extract_metadata_from_text(text: str, filename: str = "", docs: Optional[Lis
 def run_audit_checks(full_text: str, meta: Dict[str, Any]) -> List[str]:
     """Auditoria automática inspirada nos achados reais dos processos do NUPAEM."""
     alertas = []
+
+    if meta.get("retificacao_municipio"):
+        rm = meta["retificacao_municipio"]
+        alertas.append(f"RETIFICAÇÃO DE MUNICÍPIO DETECTADA NOS AUTOS (SEI {rm['doc_sei']}): corrigido de '{rm['de']}' para '{rm['para']}'.")
 
     if meta.get("sinal_agua_oleosa"):
         alertas.append("DUPLA CHECAGEM OBRIGATÓRIA ('Água Oleosa'): conferir TOG nos autos e registrar apenas a fração oleosa/tóxica no volume.")
@@ -548,7 +895,7 @@ def run_audit_checks(full_text: str, meta: Dict[str, Any]) -> List[str]:
             alertas.append("PENDÊNCIA DE DOCUMENTAÇÃO: O Relatório de Vistoria apontou ausência de relatório de atendimento e destinação de resíduos nos autos.")
 
     tem_diligencia = bool(re.search(r"E-mail\s*-\s*\d{7,8}", full_text, re.I))
-    tem_relatorio_emp = bool(re.search(r"relat[oó]rio de atendimento ao acidente contendo|relat[oó]rio de acompanhamento|RAIPO|RDI|140/GMA", full_text, re.I))
+    tem_relatorio_emp = bool(re.search(r"relat[oó]rio de atendimento ao acidente contendo|relat[oó]rio de acompanhamento|RAIPO|RDI|140/GMA|Relatorio_de_Atendimento", full_text, re.I))
     if tem_diligencia and not tem_relatorio_emp:
         alertas.append("SILÊNCIO DO EMPREENDEDOR: Há diligência expedida nos autos, mas nenhum Relatório de Atendimento da empresa foi identificado.")
 

@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.8 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.10 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -65,7 +65,7 @@ from core.incremental_import import extrair_novos_registros_excel
 from core.library_store import SigeacLibraryStore
 from core.risk_engine import evaluate_risk, evaluate_risk_multi, load_onu_table
 from core.router import route_incident
-from core.sei_parser import parse_sei_bundle
+from core.sei_parser import comparar_com_registro_existente, parse_sei_bundle
 from core.sharepoint_store import (
     aplicar_delta_local_df,
     carregar_bases_sispnapa,
@@ -397,7 +397,7 @@ with tab1:
     )
     if uploaded is not None and st.session_state.get("_last_file") != uploaded.name:
         with st.spinner("Extraindo metadados, histórico SEI e executando auditoria automática..."):
-            st.session_state["parsed_sei"] = parse_sei_bundle(uploaded.read(), uploaded.name)
+            st.session_state["parsed_sei"] = parse_sei_bundle(uploaded.read(), uploaded.name, jurisdicoes_uf=jurs_json)
             st.session_state["_last_file"] = uploaded.name
             st.session_state.pop("last_saved_id", None)
 
@@ -460,7 +460,31 @@ with tab1:
     if processo_sei or nro_siema:
         dups = check_duplicate_in_df(df_incidentes_vivo, nro_siema, processo_sei, processos_consolidados=procs_cons)
         if dups:
-            st.error(f"**Possível duplicidade ({len(dups)} registro(s)):** " + ", ".join(f"{d['id_incidente']} ({d['processo_tramitacao_sei']})" for d in dups[:5]))
+            st.error(f"**Processo já cadastrado ({len(dups)} registro(s)):** " + ", ".join(f"{d['id_incidente']} ({d['processo_tramitacao_sei']})" for d in dups[:5]))
+            dup_id0 = str(dups[0]["id_incidente"])
+            hit_dup = df_incidentes_vivo[df_incidentes_vivo["id_incidente"].astype(str) == dup_id0]
+            if not hit_dup.empty and parsed:
+                diffs_t1 = comparar_com_registro_existente(parsed, hit_dup.iloc[0].to_dict())
+                with st.expander(f"🔄 Ver alterações nos autos em relação a {dup_id0} ({len(diffs_t1)} diferença(s))", expanded=bool(diffs_t1)):
+                    if diffs_t1:
+                        st.dataframe(pd.DataFrame(diffs_t1)[["rotulo", "valor_base", "valor_autos", "tipo"]].rename(columns={"rotulo": "Campo", "valor_base": "Na Base Atual", "valor_autos": "Nos Autos (ZIP)", "tipo": "Tipo"}), use_container_width=True, hide_index=True)
+                    else:
+                        st.info("Nenhuma divergência de dados detectada entre o ZIP e o registro atual.")
+                    if st.button(f"✏️ Abrir {dup_id0} na Aba 2 (Andamento & Edição)", key="btn_t1_goto_t2"):
+                        st.session_state["selected_inc_id_edit"] = dup_id0
+                        st.session_state["_sigeac_toast"] = f"Incidente {dup_id0} selecionado na Aba 2!"
+                        st.rerun()
+
+    ev_t1 = parsed.get("evolucao") or {}
+    if ev_t1.get("retificacoes") or ev_t1.get("proximos_encaminhamentos"):
+        with st.expander("🧭 Evolução dos Autos & Sugestão de Próximos Encaminhamentos", expanded=bool(ev_t1.get("retificacoes"))):
+            for rt_m in ev_t1.get("retificacoes", []):
+                st.warning(f"📌 {rt_m}")
+            ult_t1 = ev_t1.get("ultimo_tramite") or {}
+            if ult_t1.get("sei"):
+                st.caption(f"Último despacho nos autos: **SEI {ult_t1['sei']}** ({ult_t1.get('data') or '-'}) · De: **{ult_t1.get('de') or '-'}** → Para: **{ult_t1.get('para') or '-'}**")
+            for px_m in ev_t1.get("proximos_encaminhamentos", []):
+                st.info(px_m)
 
     st.markdown("---")
     onu_table = load_onu_table()
@@ -980,6 +1004,71 @@ with tab2:
             if not perms["editar_andamento_inicial"]:
                 st.info("👁️ Modo somente leitura (Perfil **Visualização**).")
             else:
+                with st.expander("📂 Reanalisar ZIP Atualizado deste Processo (Detectar Mudanças & Próximos Passos)", expanded=False):
+                    st.caption("Suba o ZIP mais recente deste processo SEI (ex.: após retorno de Unidade Técnica ou relatório da empresa) para comparar alterações nos dados iniciais e sugerir os próximos encaminhamentos.")
+                    up_t2 = st.file_uploader("ZIP atualizado do SEI:", type=["zip", "pdf"], key=f"up_t2_re_{id_sel}")
+                    if up_t2 is not None:
+                        meta_t2 = parse_sei_bundle(up_t2.read(), up_t2.name, jurisdicoes_uf=jurs_json)
+                        ev_t2 = meta_t2.get("evolucao") or {}
+                        ult_t2 = ev_t2.get("ultimo_tramite") or {}
+                        if ult_t2.get("sei"):
+                            st.caption(f"Último despacho detectado: **SEI {ult_t2['sei']}** ({ult_t2.get('data') or '-'}) · De: **{ult_t2.get('de') or '-'}** → Para: **{ult_t2.get('para') or '-'}**")
+                        for rt_2 in ev_t2.get("retificacoes", []):
+                            st.warning(f"📌 {rt_2}")
+                        for px_2 in ev_t2.get("proximos_encaminhamentos", []):
+                            st.info(px_2)
+
+                        diffs_t2 = comparar_com_registro_existente(meta_t2, row)
+                        if not diffs_t2:
+                            st.success("Os dados salvos na base já estão alinhados com os documentos deste ZIP.")
+                        else:
+                            st.markdown("**Diferenças / Novos documentos detectados (Base Atual × Autos Atualizados):**")
+                            df_diff_t2 = pd.DataFrame(diffs_t2)
+                            st.dataframe(
+                                df_diff_t2[["rotulo", "valor_base", "valor_autos", "tipo"]].rename(
+                                    columns={"rotulo": "Campo", "valor_base": "Na Base Atual", "valor_autos": "Nos Autos (ZIP)", "tipo": "Tipo"}
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                            campos_escolhidos = st.multiselect(
+                                "Selecione quais atualizações aplicar neste registro:",
+                                options=[d["campo"] for d in diffs_t2],
+                                default=[d["campo"] for d in diffs_t2 if d["tipo"] == "Novo dado" or d["campo"] in {"municipio", "localidade"}],
+                                format_func=lambda c: next((f"{d['rotulo']}: {d['valor_base']} → {d['valor_autos']}" for d in diffs_t2 if d["campo"] == c), c),
+                                key=f"ms_diff_{id_sel}",
+                            )
+                            if st.button("✨ Aplicar Alterações Selecionadas na Base", type="primary", disabled=not campos_escolhidos, key=f"btn_apply_diff_{id_sel}"):
+                                updates_diff = {}
+                                for d in diffs_t2:
+                                    if d["campo"] in campos_escolhidos:
+                                        if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final"} and not perms["concluir_arquivar"]:
+                                            continue
+                                        updates_diff[d["campo"]] = float(d["valor_autos"]) if d["campo"] == "quantidade" else d["valor_autos"]
+                                        if d["campo"] == "municipio":
+                                            j_new = _lookup_jurisdicao_unificado(d["valor_autos"], jurs_json)
+                                            if j_new:
+                                                updates_diff["jurisdicao"] = j_new
+                                if updates_diff:
+                                    if usar_sp_inc:
+                                        rec_m2 = {**row, **updates_diff}
+                                        rec_m2["estado_investigacao"] = calcular_estado_investigacao(rec_m2)
+                                        pay_m2 = build_power_automate_payload(
+                                            rec_m2, {"fluxo_id": rec_m2.get("fluxo_id", ""), "prazo_dias": int(rec_m2.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                            acao="Upsert",
+                                        )
+                                        ok_m2, msg_m2 = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_m2)
+                                        if ok_m2:
+                                            st.session_state["df_incidentes_sp"] = aplicar_delta_local_df(df_incidentes_vivo, id_sel, rec_m2)
+                                            st.session_state["_sigeac_toast"] = f"{id_sel} atualizado ({len(updates_diff)} campo(s)) → {rec_m2['estado_investigacao']}"
+                                            st.rerun()
+                                        else:
+                                            st.error(f"Falha ao atualizar no SharePoint: {msg_m2}")
+                                    else:
+                                        upd_r2 = update_incidente_andamento(id_sel, updates_diff, DEFAULT_DB_PATH, permitir_encerramento=perms["concluir_arquivar"])
+                                        st.session_state["_sigeac_toast"] = f"{id_sel} atualizado → {upd_r2['estado_investigacao']}"
+                                        st.rerun()
+
                 with st.form(f"form_and_{id_sel}", border=True):
                     e1, e2 = st.columns(2)
                     with e1:
