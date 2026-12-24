@@ -1986,7 +1986,7 @@ with tab6:
             if pc_st_flt != "Todos":
                 df_pc = df_pc[df_pc["status_9966"].fillna("").astype(str) == pc_st_flt]
 
-        cols_pc_show = [c for c in ["nome_comercial", "status_9966", "classe_9966", "nocividade_pura", "oleoso", "nro_onu", "fispq_sei", "laudo_sei", "observacao"] if c in df_pc.columns]
+        cols_pc_show = [c for c in ["nome_comercial", "status_9966", "classe_9966", "nocividade_pura", "oleoso", "nro_onu", "classe_onu", "frases_ghs", "fispq_sei", "laudo_sei", "observacao"] if c in df_pc.columns]
         ev_pc = st.dataframe(df_pc[cols_pc_show].reset_index(drop=True), use_container_width=True, hide_index=True, height=280, on_select="rerun", selection_mode="single-row", key="tbl_pc_edit")
 
         pc_col_ed, pc_col_new = st.columns(2)
@@ -2004,6 +2004,7 @@ with tab6:
                     ep_cls = st.selectbox("Classe 9.966 (Definitiva):", ["", "A", "B", "C", "D", "OS"], index=["", "A", "B", "C", "D", "OS"].index(p_cur.get("classe_9966", "")) if p_cur.get("classe_9966", "") in ["", "A", "B", "C", "D", "OS"] else 0)
                     ep_noc = st.text_input("Nocividade (Forma Pura):", value=str(p_cur.get("nocividade_pura") or ""))
                     ep_onu = st.text_input("Nº ONU (Terrestre):", value=str(p_cur.get("nro_onu") or ""))
+                    ep_cls_onu = st.text_input("Classe de Risco / Classe ONU (Terrestre):", value=str(p_cur.get("classe_onu") or ""), placeholder="Ex.: 3, 2.3, 6.1, 8")
                     ep_ghs = st.text_input("Frases GHS:", value=str(p_cur.get("frases_ghs") or ""))
                     ep_fispq = st.text_input("FISPQ / FDS (SEI):", value=str(p_cur.get("fispq_sei") or ""))
                     ep_laudo = st.text_input("Laudo / Parecer (SEI):", value=str(p_cur.get("laudo_sei") or ""))
@@ -2014,6 +2015,7 @@ with tab6:
                             "nome_comercial": ep_nome.strip(), "ambito": ep_amb, "oleoso": ep_ole,
                             "status_9966": ep_st, "classe_9966": (ep_cls if ep_st == "Definitiva" else ""),
                             "nocividade_pura": ep_noc.strip(), "nro_onu": ep_onu.strip(),
+                            "classe_onu": ep_cls_onu.strip(),
                             "frases_ghs": ep_ghs.strip(), "fispq_sei": ep_fispq.strip(),
                             "laudo_sei": ep_laudo.strip(), "observacao": ep_obs.strip(),
                         })
@@ -2045,6 +2047,7 @@ with tab6:
                     key="np_noc",
                 )
                 np_onu = st.text_input("Nº ONU (Terrestre, opcional):", key="np_onu")
+                np_cls_onu = st.text_input("Classe de Risco / Classe ONU (Terrestre, opcional):", placeholder="Ex.: 3, 2.3, 6.1, 8", key="np_cls_onu")
                 np_ghs = st.text_input("Frases GHS (opcional):", key="np_ghs")
                 np_fispq = st.text_input("FISPQ / FDS (SEI, opcional):", key="np_fispq")
                 np_obs = st.text_area("Observação / Parecer:", height=65, key="np_obs")
@@ -2061,7 +2064,7 @@ with tab6:
                             "nocividade_pura": (np_cls if (np_st == "Definitiva" and np_cls) else np_noc),
                             "nocividade_diluida": "", "fispq_sei": np_fispq.strip(),
                             "data_revisao": "", "laudo_sei": "", "data_laudo": "",
-                            "nro_onu": np_onu.strip(), "classe_onu": "", "frases_ghs": np_ghs.strip(),
+                            "nro_onu": np_onu.strip(), "classe_onu": np_cls_onu.strip(), "frases_ghs": np_ghs.strip(),
                             "observacao": np_obs.strip(),
                         }
                         ok_pn, msg_pn = lib_store.save_unit_produtos_catalogo(uf_ativa, list(prods_cat_json or []) + [novo_item], email_logado)
