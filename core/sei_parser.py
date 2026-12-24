@@ -335,20 +335,48 @@ def _data_br_para_iso(dt_br: str) -> str:
     return f"{y}-{m.group(2)}-{m.group(1)}"
 
 
-def analisar_evolucao_processo(docs: List[Dict[str, str]], meta: Dict[str, Any]) -> Dict[str, Any]:
+def _eh_ato_ceneac(txt: str) -> bool:
+    """Identifica se um Despacho/Ofício/E-mail foi expedido pelo Ceneac/Sede."""
+    return bool(re.search(
+        r"(?:Despacho|Of[íi]cio)\s+n[º°]?\s*\d+/\d{4}-[^\n]*(?:Ceneac|Secoate|Coate|Cgema)|"
+        r"CENTRO NACIONAL DE EMERG[ÊE]NCIAS AMBIENTAIS E CLIM[ÁA]TICAS\s*\n\s*(?:Despacho|Of[íi]cio)|"
+        r"Equipe\s+Ceneac|emergenciasambientais\.sede@ibama\.gov\.br",
+        txt[:1800],
+        re.I,
+    ))
+
+
+def analisar_evolucao_processo(
+    docs: List[Dict[str, str]],
+    meta: Dict[str, Any],
+    uf_acidente: str = "",
+) -> Dict[str, Any]:
     """
-    Analisa a linha do tempo real dos autos para:
-      - Extrair números SEI e datas de 1ª Diligência, Relatório da Empresa, Vistoria e Análise Final
-      - Identificar o último despacho/movimentação (ex.: retorno de Unidade Técnica do interior)
-      - Detectar retificações (município, ausência de vazamento)
-      - Sugerir próximos encaminhamentos práticos para o NUPAEM
+    Analisa a linha do tempo real dos autos (v1.11):
+      - Separa '1ª Remessa' (despacho inicial do Ceneac -> UF) de '1ª Diligência'
+      - Regra oficial de 1ª Diligência: primeiro ato efetivo do Nupaem/UT/Dipam/Difis
+        (ou do Ceneac, SOMENTE quando o acidente ocorrer no DF):
+          1) E-mail SEI ou Ofício solicitando relatório à empresa ou encaminhando à OEMA/CETESB
+          2) Relatório de Vistoria direto (quando não houve ofício/e-mail prévio)
+          3) Documento final de análise direto (Informação Técnica, Laudo Técnico,
+             Laudo de Constatação, Parecer / Parecer Técnico)
+      - Identifica o último despacho/movimentação, retificações e próximos encaminhamentos.
     """
+    uf_norm = str(uf_acidente or "").strip().upper()
+    eh_df = (uf_norm == "DF") or (
+        not uf_norm and _norm_ascii(meta.get("municipio", "")) in {"brasilia", "distrito federal"}
+    )
+
     ev: Dict[str, Any] = {
+        "sei_1a_remessa": "",
+        "data_1a_remessa": "",
         "sei_1a_diligencia": "",
         "data_1a_diligencia": "",
+        "tipo_1a_diligencia": "",
         "sei_relatorio_empresa": "",
         "data_relatorio_recebido": "",
         "sei_vistoria": "",
+        "data_vistoria": "",
         "sei_doc_final": "",
         "data_doc_final": "",
         "tipo_doc_final": "",
@@ -372,51 +400,36 @@ def analisar_evolucao_processo(docs: List[Dict[str, str]], meta: Dict[str, Any])
     enviado_para_ut = ""
     doc_conclusivo_ut = ""
 
+    def _registrar_1a_dil(sei_v: str, dt_v: str, tipo_v: str):
+        if not ev["sei_1a_diligencia"] and sei_v:
+            ev["sei_1a_diligencia"] = sei_v
+            ev["data_1a_diligencia"] = dt_v
+            ev["tipo_1a_diligencia"] = tipo_v
+
     for d in (docs or []):
         arq = str(d.get("arquivo") or "")
         arq_l = arq.lower()
         sei = str(d.get("sei") or "")
         dt_iso = _data_br_para_iso(d.get("data", ""))
         txt = str(d.get("texto") or "")
+        eh_ceneac = _eh_ato_ceneac(txt)
 
-        # 1ª Diligência (e-mail SEI expedido em .html de solicitação de relatório ou envio à CETESB/OEMA)
-        if not ev["sei_1a_diligencia"] and "e_mail" in arq_l and arq_l.endswith((".html", ".htm")) and (
-            re.search(r"solicita[çc][ãa]o\s+d[eo]\s+relat[óo]rio|por\s+compet[êe]ncia.*cetesb|solicitamos.*relat[óo]rio", txt, re.I)
-            or re.search(r"cetesb|rumolog|portoss|bravaenergia", txt, re.I)
-        ):
-            if not re.search(r"coord\.meioambiente@antt|sufer@antt|comunicado_de_acidente_ambiental", arq_l + " " + txt[:400], re.I):
-                ev["sei_1a_diligencia"] = sei
-                ev["data_1a_diligencia"] = dt_iso
-
-        # Relatório de Vistoria
-        if not ev["sei_vistoria"] and re.search(r"relatorio_de_vistoria|vistoria", arq_l):
-            ev["sei_vistoria"] = sei
-
-        # Relatório da Empresa
-        if not ev["sei_relatorio_empresa"] and (
-            re.search(r"relatorio_de_atendimento|relatorio_tecnico|\b\d+_relatorio\.pdf$", arq_l)
-        ):
-            ev["sei_relatorio_empresa"] = sei
-            ev["data_relatorio_recebido"] = dt_iso
-
-        # Documento de Análise Final (Informação Técnica, Laudo Técnico)
-        if re.search(r"informacao_tecnica|laudo_tecnico|laudo_de_constatacao|parecer", arq_l):
-            ev["sei_doc_final"] = sei
-            ev["data_doc_final"] = dt_iso
-            ev["tipo_doc_final"] = "Informação Técnica" if "informacao" in arq_l else ("Laudo Técnico" if "laudo" in arq_l else "Parecer")
-
-        # Retificação de ausência de vazamento (Despacho NUPAEM/UT/CENEAC)
-        if "despacho" in arq_l and re.search(r"retificar\s+o\s+comunicado\s+do\s+siema|n[ãa]o\s+houve\s+vazamento", txt, re.I):
-            if re.search(r"n[ãa]o\s+houve\s+vazamento", txt, re.I):
-                sem_vazamento_retif = True
-                ev["retificacoes"].append(f"Despacho SEI {sei} informa **ausência de vazamento** (revisar quantidade para `0` e ambiente para `Nenhum`).")
-
-        # Rastreia despachos para identificar o último trâmite
+        # A) Despachos: separa 1ª Remessa (Ceneac -> UF) de tramitações internas/retornos de UT
         if "despacho" in arq_l:
             m_de = re.search(r"Despacho\s+n[º°]?\s*\d+/\d{4}-([^\n]+)", txt, re.I)
             m_para = re.search(r"[ÀA]/Ao\s+([^\n]+)", txt, re.I)
             de_unid = m_de.group(1).strip() if m_de else ""
             para_unid = m_para.group(1).strip() if m_para else ""
+
+            # 1ª Remessa: Ceneac encaminhando à UF (NUPAEM / DIPAM / DIFIS / SUPES) — checa APENAS o destinatário (À/Ao)
+            if (not ev["sei_1a_remessa"]) and re.search(r"Ceneac|Secoate|Coate", de_unid, re.I) and re.search(
+                r"NUPAEM|DIPAM|DIFIS|FISCALIZA[ÇC][ÃA]O|PROTE[ÇC][ÃA]O AMBIENTAL|EQUIPE T[ÉE]CNICA DE PREVEN|SUPES",
+                para_unid,
+                re.I,
+            ):
+                ev["sei_1a_remessa"] = sei
+                ev["data_1a_remessa"] = dt_iso
+
             ev["ultimo_tramite"] = {
                 "sei": sei,
                 "data": d.get("data", ""),
@@ -438,6 +451,63 @@ def analisar_evolucao_processo(docs: List[Dict[str, str]], meta: Dict[str, Any])
                         ev["tipo_doc_final"] = "Despacho"
                 if re.search(r"retifica[çc][ãa]o.*ceneac|encaminhamento\s+ao\s+ceneac\s+para\s+retifica", txt, re.I):
                     pediu_retif_ceneac = True
+
+            # Retificação de ausência de vazamento
+            if re.search(r"retificar\s+o\s+comunicado\s+do\s+siema|n[ãa]o\s+houve\s+vazamento", txt, re.I):
+                if re.search(r"n[ãa]o\s+houve\s+vazamento", txt, re.I):
+                    sem_vazamento_retif = True
+                    ev["retificacoes"].append(f"Despacho SEI {sei} informa **ausência de vazamento** (revisar quantidade para `0` e ambiente para `Nenhum`).")
+            continue
+
+        # B) E-mail SEI (.html) expedido pelo Nupaem/UT (ou Ceneac no DF)
+        if "e_mail" in arq_l and arq_l.endswith((".html", ".htm")):
+            eh_encam_interno = bool(re.search(r"coord\.meioambiente@antt|sufer@antt|@ibama\.gov\.br", txt[:500].split("Para:")[-1][:200] if "Para:" in txt[:500] else "", re.I))
+            if (not eh_encam_interno) and (eh_df or not eh_ceneac):
+                if (
+                    re.search(r"solicita[çc][ãa]o\s+d[eo]\s+relat[óo]rio|por\s+compet[êe]ncia|solicitamos.*relat[óo]rio|solicitar.*relat[óo]rio|cetesb", txt, re.I)
+                    or re.search(r"rumolog|portoss|bravaenergia|petrobras|mrs|vli|cetesb", txt, re.I)
+                ):
+                    _registrar_1a_dil(sei, dt_iso, "E-mail SEI")
+            continue
+
+        # C) Ofício (.html) expedido pelo Nupaem/UT (ou Ceneac no DF) solicitando relatório/providências à empresa ou OEMA
+        if "oficio" in arq_l and arq_l.endswith((".html", ".htm")):
+            if eh_df or not eh_ceneac:
+                _registrar_1a_dil(sei, dt_iso, "Ofício")
+            continue
+
+        # D) Relatório de Vistoria (pode ser a própria 1ª diligência se não houve e-mail/ofício anterior)
+        if re.search(r"relatorio_de_vistoria|\bvistoria\b", arq_l):
+            if not ev["sei_vistoria"]:
+                ev["sei_vistoria"] = sei
+                ev["data_vistoria"] = dt_iso
+            if eh_df or not eh_ceneac:
+                _registrar_1a_dil(sei, dt_iso, "Relatório de Vistoria")
+            continue
+
+        # E) Relatório da Empresa
+        if not ev["sei_relatorio_empresa"] and re.search(r"relatorio_de_atendimento|relatorio_tecnico|\b\d+_relatorio\.pdf$", arq_l):
+            ev["sei_relatorio_empresa"] = sei
+            ev["data_relatorio_recebido"] = dt_iso
+            continue
+
+        # F) Documento Final de Análise (Informação Técnica, Laudo Técnico, Laudo de Constatação, Parecer / Parecer Técnico)
+        #    Também conta como 1ª diligência se o Nupaem/UT (ou Ceneac no DF) já foi direto para a análise conclusiva
+        if re.search(r"informacao_tecnica|laudo_tecnico|laudo_de_constatacao|\bparecer", arq_l):
+            if "informacao" in arq_l:
+                tp_doc = "Informação Técnica"
+            elif "constatacao" in arq_l:
+                tp_doc = "Laudo de Constatação"
+            elif "laudo" in arq_l:
+                tp_doc = "Laudo Técnico"
+            else:
+                tp_doc = "Parecer"
+            ev["sei_doc_final"] = sei
+            ev["data_doc_final"] = dt_iso
+            ev["tipo_doc_final"] = tp_doc
+            if eh_df or not eh_ceneac:
+                _registrar_1a_dil(sei, dt_iso, tp_doc)
+            continue
 
     # Deduplica retificações
     ev["retificacoes"] = list(dict.fromkeys(ev["retificacoes"]))
@@ -472,13 +542,15 @@ def analisar_evolucao_processo(docs: List[Dict[str, str]], meta: Dict[str, Any])
         ev["estado_sugerido"] = "3.Relatório Recebido"
     elif ev["sei_1a_diligencia"]:
         destino_txt = f" e acompanhar investigação na **{enviado_para_ut}**" if enviado_para_ut else ""
+        tp_d = ev.get("tipo_1a_diligencia") or "1ª diligência"
         ev["proximos_encaminhamentos"].append(
-            f"⏳ 1ª diligência já expedida (E-mail SEI `{ev['sei_1a_diligencia']}`): registrar andamento, monitorar prazo de 30 dias{destino_txt}."
+            f"⏳ 1ª diligência já realizada (**{tp_d}** SEI `{ev['sei_1a_diligencia']}`): registrar andamento, monitorar prazo de 30 dias{destino_txt}."
         )
         ev["estado_sugerido"] = "2.Investigação Iniciada"
     else:
+        rem_txt = f" (1ª Remessa Ceneac → UF: SEI `{ev['sei_1a_remessa']}`)" if ev["sei_1a_remessa"] else ""
         ev["proximos_encaminhamentos"].append(
-            "🆕 Processo em triagem inicial: expedir 1ª diligência (E-mail SEI) e encaminhar à UT competente (Despacho M09) ou iniciar análise direta."
+            f"🆕 Processo em triagem inicial{rem_txt}: ainda sem 1ª diligência do Nupaem/UT — expedir E-mail/Ofício SEI, realizar vistoria ou emitir análise direta."
         )
         ev["estado_sugerido"] = "1.Investigação Não Iniciada"
 
@@ -502,6 +574,7 @@ def comparar_com_registro_existente(meta: Dict[str, Any], registro_base: Dict[st
         ("quantidade", "Quantidade", meta.get("quantidade")),
         ("unidade", "Unidade", meta.get("unidade", "")),
         ("ambiente_sensivel", "Ambiente Sensível", meta.get("ambiente_sensivel", "")),
+        ("data_1a_remessa", "Data 1ª Remessa (Ceneac → UF)", ev.get("data_1a_remessa", "")),
         ("sei_1a_diligencia", "Doc. SEI 1ª Diligência", ev.get("sei_1a_diligencia", "")),
         ("data_1a_diligencia", "Data 1ª Diligência", ev.get("data_1a_diligencia", "")),
         ("sei_relatorio_empresa", "Relatório da Empresa (SEI)", ev.get("sei_relatorio_empresa", "")),
@@ -540,6 +613,7 @@ def parse_sei_bundle(
     file_bytes: bytes,
     filename: str,
     jurisdicoes_uf: Optional[Dict[str, Dict[str, Any]]] = None,
+    uf_acidente: str = "",
 ) -> Dict[str, Any]:
     """Lê um ZIP ou PDF exportado do SEI, extrai metadados, linha do tempo, evolução e alertas."""
     docs: List[Dict[str, str]] = []
@@ -589,7 +663,7 @@ def parse_sei_bundle(
     full_text = "\n".join(full_text_parts)
     meta = extract_metadata_from_text(full_text, filename=filename, docs=docs, jurisdicoes_uf=jurisdicoes_uf)
     meta["historico"] = [{"data": d["data"] or "-", "sei": d["sei"] or "-", "descricao": d["descricao"]} for d in docs]
-    meta["evolucao"] = analisar_evolucao_processo(docs, meta)
+    meta["evolucao"] = analisar_evolucao_processo(docs, meta, uf_acidente=uf_acidente)
     meta["alertas_auditoria"] = run_audit_checks(full_text, meta)
     meta["texto_bruto_resumo"] = full_text[:12000]
     return meta

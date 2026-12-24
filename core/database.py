@@ -328,13 +328,15 @@ def upsert_incidente(
     data: Dict[str, Any],
     db_path: str = DEFAULT_DB_PATH,
     prefixo_id: str = "SGC-SP",
+    forcar_estado: bool = False,
 ) -> str:
     init_db(db_path)
     rec = dict(data)
     if not str(rec.get("id_incidente") or "").strip():
         rec["id_incidente"] = generate_next_id(db_path, prefixo_id=prefixo_id)
     rec["atualizado_em"] = datetime.now().isoformat(timespec="seconds")
-    rec["estado_investigacao"] = calcular_estado_investigacao(rec)
+    if not (forcar_estado and str(rec.get("estado_investigacao") or "").strip()):
+        rec["estado_investigacao"] = calcular_estado_investigacao(rec)
 
     with get_conn(db_path) as conn:
         cols_info = conn.execute("PRAGMA table_info(incidentes)").fetchall()
@@ -353,6 +355,7 @@ def update_incidente_andamento(
     campos: Dict[str, Any],
     db_path: str = DEFAULT_DB_PATH,
     permitir_encerramento: bool = True,
+    forcar_estado: bool = False,
 ) -> Dict[str, Any]:
     init_db(db_path)
     with get_conn(db_path) as conn:
@@ -373,8 +376,9 @@ def update_incidente_andamento(
             campos_finais.pop("estado_investigacao", None)
 
     rec.update(campos_finais)
-    rec["estado_investigacao"] = calcular_estado_investigacao(rec)
-    upsert_incidente(rec, db_path=db_path)
+    if not (forcar_estado and str(rec.get("estado_investigacao") or "").strip()):
+        rec["estado_investigacao"] = calcular_estado_investigacao(rec)
+    upsert_incidente(rec, db_path=db_path, forcar_estado=forcar_estado)
     return rec
 
 
@@ -651,6 +655,7 @@ def build_power_automate_payload(
     prefixo_id: str = "SGC-SP",
     acao: str = "Upsert",
     existing_ids: Optional[List[str]] = None,
+    forcar_estado: bool = False,
 ) -> Dict[str, Any]:
     """Monta JSON padronizado de 53 colunas para SharePoint List 'SIGEAC_Incidentes'."""
     id_inc = str(incidente.get("id_incidente") or "").strip()
@@ -658,7 +663,10 @@ def build_power_automate_payload(
         id_inc = generate_next_id(db_path=db_path, prefixo_id=prefixo_id, existing_ids=existing_ids)
 
     cetesb_flag = "Sim" if str(incidente.get("cetesb_atuou", "")).strip().lower() in {"1", "true", "sim"} else "Não"
-    estado_final = calcular_estado_investigacao(incidente)
+    if forcar_estado and str(incidente.get("estado_investigacao") or "").strip():
+        estado_final = str(incidente.get("estado_investigacao")).strip()
+    else:
+        estado_final = calcular_estado_investigacao(incidente)
 
     return {
         "schema_version": "1.3",

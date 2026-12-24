@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.10 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.11 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -25,6 +25,7 @@ from core.config import (
     APP_SUBTITLE,
     APP_VERSION,
     DEFAULT_GOV_PARAMS,
+    ESTADOS_INVESTIGACAO,
     LISTA_UFS,
     ORIGENS_MARINHAS,
     ORIGENS_TERRESTRES,
@@ -397,7 +398,7 @@ with tab1:
     )
     if uploaded is not None and st.session_state.get("_last_file") != uploaded.name:
         with st.spinner("Extraindo metadados, histórico SEI e executando auditoria automática..."):
-            st.session_state["parsed_sei"] = parse_sei_bundle(uploaded.read(), uploaded.name, jurisdicoes_uf=jurs_json)
+            st.session_state["parsed_sei"] = parse_sei_bundle(uploaded.read(), uploaded.name, jurisdicoes_uf=jurs_json, uf_acidente=uf_ativa)
             st.session_state["_last_file"] = uploaded.name
             st.session_state.pop("last_saved_id", None)
 
@@ -480,6 +481,9 @@ with tab1:
         with st.expander("🧭 Evolução dos Autos & Sugestão de Próximos Encaminhamentos", expanded=bool(ev_t1.get("retificacoes"))):
             for rt_m in ev_t1.get("retificacoes", []):
                 st.warning(f"📌 {rt_m}")
+            rem_s = f"SEI `{ev_t1['sei_1a_remessa']}` ({ev_t1.get('data_1a_remessa') or '-'})" if ev_t1.get("sei_1a_remessa") else "—"
+            dil_s = f"**{ev_t1.get('tipo_1a_diligencia') or 'Ato'}** SEI `{ev_t1['sei_1a_diligencia']}` ({ev_t1.get('data_1a_diligencia') or '-'})" if ev_t1.get("sei_1a_diligencia") else "*Pendente (sem ato do Nupaem/UT)*"
+            st.caption(f"📨 **1ª Remessa (Ceneac → UF):** {rem_s}  |  📌 **1ª Diligência:** {dil_s}")
             ult_t1 = ev_t1.get("ultimo_tramite") or {}
             if ult_t1.get("sei"):
                 st.caption(f"Último despacho nos autos: **SEI {ult_t1['sei']}** ({ult_t1.get('data') or '-'}) · De: **{ult_t1.get('de') or '-'}** → Para: **{ult_t1.get('para') or '-'}**")
@@ -970,22 +974,122 @@ with tab2:
         if f_prd:
             df_flt = df_flt[df_flt["produto_harmonizado"].fillna("").astype(str).str.strip().isin(f_prd)]
 
-        st.caption(f"Mostrando **{len(df_flt)}** de **{len(df_incidentes_vivo)}** registros — clique em qualquer linha abaixo para abrir o formulário de edição.")
+        st.caption(f"Mostrando **{len(df_flt)}** de **{len(df_incidentes_vivo)}** registros — selecione 1 linha para edição individual ou marque várias linhas para **Edição em Lote**.")
         if df_flt.empty:
             st.warning("Nenhum registro encontrado para os filtros selecionados.")
         else:
-            cols_view_t2 = [c for c in ["id_incidente", "processo_tramitacao_sei", "nro_siema", "estado_investigacao", "prioridade", "origem", "empresa", "produto_harmonizado", "municipio", "data_incidente", "servidor_responsavel"] if c in df_flt.columns]
+            df_t2_view = df_flt.head(500).reset_index(drop=True)
+            cols_view_t2 = [c for c in ["id_incidente", "processo_tramitacao_sei", "nro_siema", "estado_investigacao", "prioridade", "origem", "empresa", "produto_harmonizado", "municipio", "data_incidente", "servidor_responsavel"] if c in df_t2_view.columns]
             ev_t2 = st.dataframe(
-                df_flt[cols_view_t2].head(500).reset_index(drop=True),
+                df_t2_view[cols_view_t2],
                 use_container_width=True,
                 hide_index=True,
                 height=260,
                 on_select="rerun",
-                selection_mode="single-row",
+                selection_mode="multi-row",
                 key="tbl_tab2_inc",
             )
-            if ev_t2 and getattr(ev_t2, "selection", None) and ev_t2.selection.rows:
-                st.session_state["selected_inc_id_edit"] = str(df_flt.iloc[ev_t2.selection.rows[0]]["id_incidente"])
+            sel_rows_t2 = list(ev_t2.selection.rows) if (ev_t2 and getattr(ev_t2, "selection", None) and ev_t2.selection.rows) else []
+            if len(sel_rows_t2) == 1:
+                st.session_state["selected_inc_id_edit"] = str(df_t2_view.iloc[sel_rows_t2[0]]["id_incidente"])
+
+            if perms["concluir_arquivar"]:
+                n_marc = len(sel_rows_t2)
+                lbl_lote = f"📦 Edição em Lote — Atribuição & Estado ({n_marc} selecionado(s) | {len(df_flt)} filtrado(s))"
+                with st.expander(lbl_lote, expanded=(n_marc > 1)):
+                    alvos_opcs = []
+                    if n_marc > 0:
+                        alvos_opcs.append(f"Somente os {n_marc} registro(s) marcado(s) na tabela")
+                    alvos_opcs.append(f"Todos os {len(df_flt)} registro(s) filtrados acima")
+                    escopo_lote = st.radio("Aplicar em:", alvos_opcs, horizontal=True, key="lote_escopo_t2")
+
+                    srvs_lote = set(
+                        s for s in df_incidentes_vivo["servidor_responsavel"].fillna("").astype(str).str.strip().tolist()
+                        if s and s.lower() not in {"nan", "none"}
+                    )
+                    if not df_servidores.empty and "Servidor" in df_servidores.columns:
+                        srvs_lote.update(
+                            s for s in df_servidores["Servidor"].fillna("").astype(str).str.strip().tolist()
+                            if s and s.lower() not in {"nan", "none"}
+                        )
+                    opcs_srv_lote = ["(Manter atual)"] + sorted(srvs_lote) + ["(Digitar outro nome...)"]
+                    opcs_est_lote = ["(Manter atual)"] + list(ESTADOS_INVESTIGACAO)
+
+                    bl1, bl2 = st.columns(2)
+                    with bl1:
+                        novo_srv_sel = st.selectbox("Nova Atribuição (Servidor Responsável):", opcs_srv_lote, key="lote_novo_srv")
+                        novo_srv_txt = ""
+                        if novo_srv_sel == "(Digitar outro nome...)":
+                            novo_srv_txt = st.text_input("Nome do servidor:", value="", key="lote_novo_srv_txt").strip()
+                    with bl2:
+                        novo_est_sel = st.selectbox("Novo Estado da Tramitação:", opcs_est_lote, key="lote_novo_est")
+                        preencher_dt_arq = st.checkbox(
+                            "Se mudar para '5.Arquivado', preencher Data do Arquivamento com hoje (se vazia)",
+                            value=True,
+                            key="lote_dt_arq_hoje",
+                        )
+
+                    srv_final_lote = novo_srv_txt if novo_srv_sel == "(Digitar outro nome...)" else ("" if novo_srv_sel == "(Manter atual)" else novo_srv_sel)
+                    est_final_lote = "" if novo_est_sel == "(Manter atual)" else novo_est_sel
+
+                    df_alvos_lote = df_t2_view.iloc[sel_rows_t2].copy() if (n_marc > 0 and escopo_lote.startswith("Somente")) else df_flt.copy()
+                    ids_lote = df_alvos_lote["id_incidente"].astype(str).tolist()
+
+                    if st.button(
+                        f"💾 Aplicar Alteração em Lote ({len(ids_lote)} registro(s))",
+                        type="primary",
+                        disabled=(not ids_lote or (not srv_final_lote and not est_final_lote)),
+                        key="btn_apply_lote_t2",
+                    ):
+                        if not permitir_acao_sem_duplo_clique(st.session_state, "batch_edit_t2", 4.0):
+                            st.warning("Aguarde alguns segundos antes de clicar novamente.")
+                        else:
+                            prog_l = st.progress(0.0, text="Aplicando alterações em lote...")
+                            ok_l, errs_l = 0, []
+                            df_work_l = df_incidentes_vivo.copy()
+                            hoje_iso = date.today().isoformat()
+                            for i_l, id_l in enumerate(ids_lote, start=1):
+                                hit_l = df_work_l[df_work_l["id_incidente"].astype(str) == id_l]
+                                if hit_l.empty:
+                                    continue
+                                rec_l = hit_l.iloc[0].to_dict()
+                                campos_l = {}
+                                if srv_final_lote:
+                                    campos_l["servidor_responsavel"] = srv_final_lote
+                                if est_final_lote:
+                                    campos_l["estado_investigacao"] = est_final_lote
+                                    if est_final_lote == "5.Arquivado" and preencher_dt_arq and not str(rec_l.get("data_arquivamento") or "").strip():
+                                        campos_l["data_arquivamento"] = hoje_iso
+                                rec_l.update(campos_l)
+                                if usar_sp_inc:
+                                    pay_l = build_power_automate_payload(
+                                        rec_l,
+                                        {"fluxo_id": rec_l.get("fluxo_id", ""), "prazo_dias": int(rec_l.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                        acao="Upsert",
+                                        forcar_estado=bool(est_final_lote),
+                                    )
+                                    ok_r, msg_r = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_l)
+                                    if ok_r:
+                                        df_work_l = aplicar_delta_local_df(df_work_l, id_l, rec_l)
+                                        ok_l += 1
+                                    else:
+                                        errs_l.append(f"{id_l}: {msg_r}")
+                                    time.sleep(0.15)
+                                else:
+                                    update_incidente_andamento(
+                                        id_l, campos_l, DEFAULT_DB_PATH,
+                                        permitir_encerramento=True,
+                                        forcar_estado=bool(est_final_lote),
+                                    )
+                                    ok_l += 1
+                                prog_l.progress(i_l / len(ids_lote), text=f"Atualizando {i_l}/{len(ids_lote)}: {id_l}")
+                            if usar_sp_inc:
+                                st.session_state["df_incidentes_sp"] = df_work_l
+                            if errs_l:
+                                st.warning(f"{ok_l} atualizado(s), {len(errs_l)} falha(s): " + "; ".join(errs_l[:5]))
+                            else:
+                                st.session_state["_sigeac_toast"] = f"{ok_l} incidente(s) atualizado(s) em lote!"
+                                st.rerun()
 
             opcs = df_flt["id_incidente"].tolist()[:500]
             pre_id = st.session_state.get("selected_inc_id_edit", "")
@@ -1008,8 +1112,11 @@ with tab2:
                     st.caption("Suba o ZIP mais recente deste processo SEI (ex.: após retorno de Unidade Técnica ou relatório da empresa) para comparar alterações nos dados iniciais e sugerir os próximos encaminhamentos.")
                     up_t2 = st.file_uploader("ZIP atualizado do SEI:", type=["zip", "pdf"], key=f"up_t2_re_{id_sel}")
                     if up_t2 is not None:
-                        meta_t2 = parse_sei_bundle(up_t2.read(), up_t2.name, jurisdicoes_uf=jurs_json)
+                        meta_t2 = parse_sei_bundle(up_t2.read(), up_t2.name, jurisdicoes_uf=jurs_json, uf_acidente=uf_ativa)
                         ev_t2 = meta_t2.get("evolucao") or {}
+                        rem_2 = f"SEI `{ev_t2['sei_1a_remessa']}` ({ev_t2.get('data_1a_remessa') or '-'})" if ev_t2.get("sei_1a_remessa") else "—"
+                        dil_2 = f"**{ev_t2.get('tipo_1a_diligencia') or 'Ato'}** SEI `{ev_t2['sei_1a_diligencia']}` ({ev_t2.get('data_1a_diligencia') or '-'})" if ev_t2.get("sei_1a_diligencia") else "*Pendente (sem ato do Nupaem/UT)*"
+                        st.caption(f"📨 **1ª Remessa (Ceneac → UF):** {rem_2}  |  📌 **1ª Diligência:** {dil_2}")
                         ult_t2 = ev_t2.get("ultimo_tramite") or {}
                         if ult_t2.get("sei"):
                             st.caption(f"Último despacho detectado: **SEI {ult_t2['sei']}** ({ult_t2.get('data') or '-'}) · De: **{ult_t2.get('de') or '-'}** → Para: **{ult_t2.get('para') or '-'}**")
