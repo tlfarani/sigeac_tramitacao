@@ -359,16 +359,21 @@ def analisar_evolucao_processo(
     uf_acidente: str = "",
 ) -> Dict[str, Any]:
     """
-    Analisa a linha do tempo real dos autos (v1.13):
-      - Separa '1ª Remessa' (Ceneac -> UF OU redistribuição de outro Nupaem -> esta UF) de '1ª Diligência'
-      - Regra oficial de 1ª Diligência: primeiro ato efetivo do Nupaem/UT/Dipam/Difis
-        (ou do Ceneac, SOMENTE quando o acidente ocorrer no DF):
-          1) E-mail SEI ou Ofício solicitando relatório à empresa ou encaminhando à OEMA/CETESB
-          2) Relatório de Vistoria direto
-          3) Documento final de análise direto (IT, Laudo Técnico, Laudo de Constatação, Parecer)
-      - Reconhece Despacho Simplificado de Encerramento (Nupaem/UT/Dipam -> Ceneac/CGEMA) como Doc Final:
-          • Competência estadual/municipal (OEMA) -> '6.OEMA/Arquivamento Direto'
-          • Demais motivos (rito sumário, autoria desconhecida, sem vazamento, duplicidade, etc.) -> '4.Instruído'
+    Analisa a linha do tempo real dos autos (v1.13.1):
+      - Separa '1ª Remessa' (Ceneac -> UF ou redistribuição inter-UF) de '1ª Diligência'
+      - Hierarquia estrita para Documento Final de Análise (sei_doc_final):
+          Prioridade 3 (máxima): Documento Técnico conclusivo (Informação Técnica,
+                                 Laudo Técnico, Laudo de Constatação, Parecer / Parecer Técnico)
+          Prioridade 2: Relatório de Vistoria (quando seguido de despacho conclusivo de retorno/
+                        encerramento sem IT/Laudo/Parecer posterior)
+          Prioridade 1: Despacho conclusivo da Unidade Técnica (UT -> NUPAEM), quando a própria
+                        análise foi feita no corpo do despacho (sem doc técnico nem vistoria)
+          Prioridade 0 (fallback): Despacho Simplificado de Encerramento (NUPAEM -> CENEAC),
+                        SOMENTE quando não existir documento final anterior (prioridade >= 1)
+      - Um despacho de mero encaminhamento da UT após doc técnico, ou o despacho de encerramento/
+        arquivamento do NUPAEM ao CENEAC após análise da UT, NUNCA sobrescreve o doc final técnico.
+      - Detecta arquivamento explícito ("arquivo o processo", "arquivamento nesta unidade") e
+        preenche data_arquivamento / estado_sugerido = '5.Arquivado'.
     """
     uf_norm = str(uf_acidente or "").strip().upper()
     eh_df = (uf_norm == "DF") or (
@@ -385,10 +390,13 @@ def analisar_evolucao_processo(
         "data_relatorio_recebido": "",
         "sei_vistoria": "",
         "data_vistoria": "",
+        "autor_vistoria": "",
         "sei_doc_final": "",
         "data_doc_final": "",
         "tipo_doc_final": "",
         "autor_doc_final": "",
+        "data_arquivamento": "",
+        "sei_despacho_encerramento": "",
         "motivo_encerramento_simplificado": "",
         "ultimo_tramite": {},
         "retificacoes": [],
@@ -402,11 +410,13 @@ def analisar_evolucao_processo(
             f"Município retificado nos autos (SEI {rm['doc_sei']}): **{rm['de']}** → **{rm['para']}**."
         )
 
+    doc_final_prioridade = -1  # -1=nenhum, 0=desp simplificado NUPAEM, 1=desp conclusivo UT, 2=vistoria conclusiva, 3=IT/Laudo/Parecer
     sem_vazamento_retif = False
     pediu_retif_ceneac = False
     sugeriu_encerramento = False
     encerrado_simplificado_oema = False
     encerrado_simplificado_ceneac = False
+    arquivado_no_nupaem = False
     retorno_ut_para_nupaem = False
     ut_origem_retorno = ""
     enviado_para_ut = ""
@@ -418,6 +428,17 @@ def analisar_evolucao_processo(
             ev["data_1a_diligencia"] = dt_v
             ev["tipo_1a_diligencia"] = tipo_v
 
+    def _registrar_doc_final(sei_v: str, dt_v: str, tipo_v: str, autor_v: str, prioridade: int):
+        nonlocal doc_final_prioridade
+        if not sei_v:
+            return
+        if prioridade > doc_final_prioridade or (prioridade == 3 and doc_final_prioridade == 3):
+            ev["sei_doc_final"] = sei_v
+            ev["data_doc_final"] = dt_v
+            ev["tipo_doc_final"] = tipo_v
+            ev["autor_doc_final"] = autor_v
+            doc_final_prioridade = prioridade
+
     for d in (docs or []):
         arq = str(d.get("arquivo") or "")
         arq_l = arq.lower()
@@ -426,7 +447,7 @@ def analisar_evolucao_processo(
         txt = str(d.get("texto") or "")
         eh_ceneac = _eh_ato_ceneac(txt)
 
-        # A) Despachos: separa 1ª Remessa (Ceneac -> UF ou redistribuição inter-UF) de despachos conclusivos/retornos
+        # A) Despachos
         if "despacho" in arq_l:
             m_de = re.search(r"Despacho\s+n[º°]?\s*\d+/\d{4}-([^\n]+)", txt, re.I)
             m_para = re.search(r"[ÀA]/Ao\s+([^\n]+)", txt, re.I)
@@ -435,7 +456,7 @@ def analisar_evolucao_processo(
             para_unid = m_para.group(1).strip() if m_para else ""
             assunto_d = m_ass.group(1).strip() if m_ass else ""
 
-            # 1ª Remessa: Ceneac -> UF OU redistribuição de outro Nupaem -> esta UF (marco temporal de recebimento)
+            # 1ª Remessa: Ceneac -> UF OU redistribuição de outro Nupaem -> esta UF
             eh_rem_ceneac = bool(
                 re.search(r"Ceneac|Secoate|Coate", de_unid, re.I)
                 and re.search(r"NUPAEM|DIPAM|DIFIS|FISCALIZA[ÇC][ÃA]O|PROTE[ÇC][ÃA]O AMBIENTAL|EQUIPE T[ÉE]CNICA DE PREVEN|SUPES", para_unid, re.I)
@@ -465,18 +486,24 @@ def analisar_evolucao_processo(
             if re.search(r"UT-", de_unid, re.I) and re.search(r"NUPAEM|EQUIPE T[ÉE]CNICA DE PREVEN", para_unid, re.I):
                 retorno_ut_para_nupaem = True
                 ut_origem_retorno = de_unid
-                if re.search(r"encerramento|n[ãa]o\s+se\s+vislumbram|aus[êe]ncia\s+de\s+elementos|auto\s+de\s+infra[çc][ãa]o", txt, re.I):
+                eh_conclusivo_ut = bool(re.search(
+                    r"encerramento|n[ãa]o\s+se\s+vislumbram|aus[êe]ncia\s+de\s+elementos|auto\s+de\s+infra[çc][ãa]o|"
+                    r"conclus[ãa]o\s+da\s+investiga|arquivamento|sem\s+provid[êe]ncias\s+adicionais",
+                    txt,
+                    re.I,
+                ))
+                if eh_conclusivo_ut:
                     sugeriu_encerramento = True
                     doc_conclusivo_ut = sei
-                    if not ev["sei_doc_final"]:
-                        ev["sei_doc_final"] = sei
-                        ev["data_doc_final"] = dt_iso
-                        ev["tipo_doc_final"] = "Despacho"
-                        ev["autor_doc_final"] = _extrair_assinante_sei(txt)
+                    if doc_final_prioridade < 3:
+                        if ev["sei_vistoria"] and re.search(r"relat[óo]rio\s+de\s+vistoria", txt, re.I):
+                            _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2)
+                        else:
+                            _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=1)
                 if re.search(r"retifica[çc][ãa]o.*ceneac|encaminhamento\s+ao\s+ceneac\s+para\s+retifica", txt, re.I):
                     pediu_retif_ceneac = True
 
-            # Despacho Simplificado de Encerramento (NUPAEM/UT/DIPAM/DIFIS/SUPES -> CENEAC/CGEMA)
+            # Despacho de Encerramento / Arquivamento (NUPAEM/UT/DIPAM/DIFIS/SUPES -> CENEAC/CGEMA)
             eh_unid_regional = bool(re.search(r"Nupaem|UT-|Dipam|Difis|Supes", de_unid, re.I))
             eh_dest_ceneac = bool(re.search(r"CENEAC|CENTRO NACIONAL DE EMERG[ÊE]NCIAS|CGEMA", para_unid, re.I))
             if eh_unid_regional and eh_dest_ceneac:
@@ -491,17 +518,25 @@ def analisar_evolucao_processo(
                 ))
                 eh_motivo_enc_simpl = bool(re.search(
                     r"n[ãa]o\s+restam\s+dilig[êe]ncias|encerramento\s+da\s+(?:apura[çc][ãa]o|ocorr[êe]ncia)|"
-                    r"sugere-se\s+o\s+encerramento|sugerindo\s+o\s+encerramento|sem\s+provid[êe]ncias\s+adicionais|"
-                    r"duplicidade|rito\s+sum[áa]rio|aus[êe]ncia\s+de\s+elementos|arquivamento",
+                    r"despacho\s+de\s+encerramento|sugere-se\s+o\s+encerramento|sugerindo\s+o\s+encerramento|"
+                    r"sem\s+provid[êe]ncias\s+adicionais|duplicidade|rito\s+sum[áa]rio|aus[êe]ncia\s+de\s+elementos|"
+                    r"arquivo\s+o\s+processo|arquivamento",
                     bloco_analise,
                     re.I,
                 ))
                 if eh_motivo_oema or eh_motivo_enc_simpl:
-                    ev["sei_doc_final"] = sei
-                    ev["data_doc_final"] = dt_iso
-                    ev["tipo_doc_final"] = "Despacho"
-                    ev["autor_doc_final"] = _extrair_assinante_sei(txt)
+                    ev["sei_despacho_encerramento"] = sei
                     encerrado_simplificado_ceneac = True
+                    if re.search(r"arquivo\s+o\s+processo|arquiva-se\s+o\s+processo|conclu[íi]do\s+e\s+arquivado", bloco_analise, re.I):
+                        arquivado_no_nupaem = True
+                        if dt_iso:
+                            ev["data_arquivamento"] = dt_iso
+                    # Prioridade 0: SÓ vira doc_final se NÃO houver doc técnico (3), vistoria conclusiva (2) nem despacho conclusivo da UT (1)
+                    if doc_final_prioridade < 0 and ev["sei_vistoria"] and re.search(r"relat[óo]rio\s+de\s+vistoria", bloco_analise, re.I):
+                        _registrar_doc_final(ev["sei_vistoria"], ev["data_vistoria"], "Relatório de Vistoria", ev["autor_vistoria"], prioridade=2)
+                    else:
+                        _registrar_doc_final(sei, dt_iso, "Despacho", _extrair_assinante_sei(txt), prioridade=0)
+
                     if eh_motivo_oema:
                         encerrado_simplificado_oema = True
                         ev["motivo_encerramento_simplificado"] = "Competência OEMA (Estadual/Municipal)"
@@ -512,7 +547,7 @@ def analisar_evolucao_processo(
                     elif re.search(r"n[ãa]o\s+houve\s+vazamento", bloco_analise, re.I):
                         ev["motivo_encerramento_simplificado"] = "Ausência de Vazamento"
                     else:
-                        ev["motivo_encerramento_simplificado"] = "Encerramento Simplificado (NUPAEM → CENEAC)"
+                        ev["motivo_encerramento_simplificado"] = "Encerramento / Arquivamento (NUPAEM → CENEAC)"
 
             # Retificação de ausência de vazamento
             if re.search(r"retificar\s+o\s+comunicado\s+do\s+siema|n[ãa]o\s+houve\s+vazamento", txt, re.I):
@@ -543,6 +578,7 @@ def analisar_evolucao_processo(
             if not ev["sei_vistoria"]:
                 ev["sei_vistoria"] = sei
                 ev["data_vistoria"] = dt_iso
+                ev["autor_vistoria"] = _extrair_assinante_sei(txt)
             if eh_df or not eh_ceneac:
                 _registrar_1a_dil(sei, dt_iso, "Relatório de Vistoria")
             continue
@@ -553,7 +589,7 @@ def analisar_evolucao_processo(
             ev["data_relatorio_recebido"] = dt_iso
             continue
 
-        # F) Documento Final de Análise (IT, Laudo Técnico, Laudo de Constatação, Parecer)
+        # F) Documento Final de Análise Técnico (Prioridade 3 — prevalece sobre qualquer despacho)
         if re.search(r"informacao_tecnica|laudo_tecnico|laudo_de_constatacao|\bparecer", arq_l):
             if "informacao" in arq_l:
                 tp_doc = "Informação Técnica"
@@ -563,10 +599,7 @@ def analisar_evolucao_processo(
                 tp_doc = "Laudo Técnico"
             else:
                 tp_doc = "Parecer"
-            ev["sei_doc_final"] = sei
-            ev["data_doc_final"] = dt_iso
-            ev["tipo_doc_final"] = tp_doc
-            ev["autor_doc_final"] = _extrair_assinante_sei(txt)
+            _registrar_doc_final(sei, dt_iso, tp_doc, _extrair_assinante_sei(txt), prioridade=3)
             if eh_df or not eh_ceneac:
                 _registrar_1a_dil(sei, dt_iso, tp_doc)
             continue
@@ -578,25 +611,31 @@ def analisar_evolucao_processo(
     ult = ev["ultimo_tramite"]
     if encerrado_simplificado_oema:
         ev["proximos_encaminhamentos"].append(
-            f"✅ Despacho Simplificado de Encerramento por **Competência OEMA** já expedido ao CENEAC (SEI `{ev['sei_doc_final']}`): "
+            f"✅ Despacho Simplificado de Encerramento por **Competência OEMA** já expedido ao CENEAC (SEI `{ev['sei_despacho_encerramento'] or ev['sei_doc_final']}`): "
             f"enquadrar como **`6.OEMA/Arquivamento Direto`** (sai do backlog aberto e pode ser filtrado nas Metas GDAEM)."
         )
         ev["estado_sugerido"] = "6.OEMA/Arquivamento Direto"
+    elif arquivado_no_nupaem:
+        ev["proximos_encaminhamentos"].append(
+            f"🗄️ Processo já encerrado e arquivado nesta unidade (Despacho SEI `{ev['sei_despacho_encerramento']}` em `{ev['data_arquivamento']}`), "
+            f"com Doc. Final de Análise preservado: **{ev['tipo_doc_final']}** SEI `{ev['sei_doc_final']}` ({ev.get('autor_doc_final') or 'autor nos autos'})."
+        )
+        ev["estado_sugerido"] = "5.Arquivado"
     elif encerrado_simplificado_ceneac:
         mot_s = ev.get("motivo_encerramento_simplificado") or "Encerramento Simplificado"
         ev["proximos_encaminhamentos"].append(
-            f"🏁 Despacho Simplificado ao CENEAC identificado (**{mot_s}**, SEI `{ev['sei_doc_final']}`): "
-            f"processo **`4.Instruído`** — acompanhar conclusão/arquivamento."
+            f"🏁 Despacho de Encerramento ao CENEAC identificado (**{mot_s}**, SEI `{ev['sei_despacho_encerramento']}`): "
+            f"Doc. Final de Análise = **{ev['tipo_doc_final']}** SEI `{ev['sei_doc_final']}` → estado **`4.Instruído`**."
         )
         ev["estado_sugerido"] = "4.Instruído"
     elif retorno_ut_para_nupaem and sugeriu_encerramento:
         if pediu_retif_ceneac or meta.get("retificacao_municipio"):
             ev["proximos_encaminhamentos"].append(
-                f"📨 Processo retornou da **{ut_origem_retorno}** (Despacho SEI `{doc_conclusivo_ut}`): gerar **Despacho M16a à CENEAC** solicitando **retificação da localidade no SIEMA e encerramento** da ocorrência."
+                f"📨 Processo retornou da **{ut_origem_retorno}** (Doc. Final: **{ev['tipo_doc_final']}** SEI `{ev['sei_doc_final']}`): gerar **Despacho M16a à CENEAC** solicitando **retificação da localidade no SIEMA e encerramento** da ocorrência."
             )
         else:
             ev["proximos_encaminhamentos"].append(
-                f"🏁 Processo retornou da **{ut_origem_retorno}** com manifestação conclusiva (SEI `{doc_conclusivo_ut}`): gerar **Despacho M16a à CENEAC** para encerramento e arquivar."
+                f"🏁 Processo retornou da **{ut_origem_retorno}** com análise conclusiva (**{ev['tipo_doc_final']}** SEI `{ev['sei_doc_final']}`): gerar **Despacho M16a à CENEAC** para encerramento e arquivar."
             )
         ev["estado_sugerido"] = "4.Instruído"
     elif ev["sei_doc_final"]:
@@ -659,6 +698,7 @@ def comparar_com_registro_existente(meta: Dict[str, Any], registro_base: Dict[st
         ("data_doc_final", "Data Doc. Final", ev.get("data_doc_final", "")),
         ("tipo_doc_final", "Tipo Doc. Final", ev.get("tipo_doc_final", "")),
         ("autor_doc_final", "Autor Doc. Final", ev.get("autor_doc_final", "")),
+        ("data_arquivamento", "Data do Arquivamento", ev.get("data_arquivamento", "")),
         ("estado_investigacao", "Estado da Tramitação (Sugerido)", ev.get("estado_sugerido", "")),
     ]
     diffs: List[Dict[str, Any]] = []

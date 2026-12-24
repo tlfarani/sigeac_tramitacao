@@ -1083,7 +1083,7 @@ with tab1:
         for k_ev in (
             "sei_1a_diligencia", "data_1a_diligencia",
             "sei_relatorio_empresa", "data_relatorio_recebido",
-            "sei_vistoria", "sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final",
+            "sei_vistoria", "sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "data_arquivamento",
         ):
             if ev_t1.get(k_ev) and not inc_para_pa.get(k_ev):
                 inc_para_pa[k_ev] = ev_t1[k_ev]
@@ -1473,7 +1473,7 @@ with tab2:
                                 updates_diff = {}
                                 for d in diffs_t2:
                                     if d["campo"] in campos_escolhidos:
-                                        if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final"} and not perms["concluir_arquivar"]:
+                                        if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final", "data_arquivamento"} and not perms["concluir_arquivar"]:
                                             continue
                                         if d["campo"] == "estado_investigacao" and not perms["concluir_arquivar"]:
                                             continue
