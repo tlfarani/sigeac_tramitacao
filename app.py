@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.12 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.13 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -56,7 +56,9 @@ from core.database import (
     upsert_incidente,
 )
 from core.doc_generator import (
+    MOTIVOS_DESPACHO_M16A,
     build_bacia_history_table_html,
+    render_despacho_simplificado_m16a,
     render_email_from_text,
     render_html_from_text,
 )
@@ -1003,16 +1005,53 @@ with tab1:
         if re.match(r"^\d{2}/\d{2}/\d{4}$", str(inc_para_pa.get("data_incidente", ""))):
             d, m, y = inc_para_pa["data_incidente"].split("/")
             inc_para_pa["data_incidente"] = f"{y}-{m}-{d}"
-        inc_para_pa["data_1a_remessa"] = date.today().isoformat()
-        pa_payload = build_power_automate_payload(inc_para_pa, fluxo_res, DEFAULT_DB_PATH, prefixo_id=prefixo_id, existing_ids=existing_ids)
+
+        # Aproveita marcos temporais e docs SEI já detectados na evolução dos autos
+        inc_para_pa["data_1a_remessa"] = ev_t1.get("data_1a_remessa") or date.today().isoformat()
+        for k_ev in (
+            "sei_1a_diligencia", "data_1a_diligencia",
+            "sei_relatorio_empresa", "data_relatorio_recebido",
+            "sei_vistoria", "sei_doc_final", "data_doc_final", "tipo_doc_final", "autor_doc_final",
+        ):
+            if ev_t1.get(k_ev) and not inc_para_pa.get(k_ev):
+                inc_para_pa[k_ev] = ev_t1[k_ev]
 
         st.markdown("#### Gravação do Registro")
+        est_sug_t1 = (
+            ev_t1.get("estado_sugerido")
+            or fluxo_res.get("estado_forcado")
+            or inc_para_pa.get("estado_investigacao")
+            or "1.Investigação Não Iniciada"
+        )
+        if est_sug_t1 not in ESTADOS_INVESTIGACAO:
+            est_sug_t1 = "1.Investigação Não Iniciada"
+
+        if perfil_usuario == "Apoio / Terceirizado":
+            opcs_est_t1 = [e for e in ESTADOS_INVESTIGACAO if e not in {"4.Instruído", "5.Arquivado"}]
+            if est_sug_t1 not in opcs_est_t1:
+                est_sug_t1 = "0.Aguardando Revisão"
+        else:
+            opcs_est_t1 = list(ESTADOS_INVESTIGACAO)
+
+        seed_est_t1 = f"t1_est_{uploaded.name if uploaded else 'manual'}_{est_sug_t1}"
+        estado_t1_sel = st.selectbox(
+            "Estado da Tramitação (sugerido — editável):",
+            opcs_est_t1,
+            index=opcs_est_t1.index(est_sug_t1),
+            key=seed_est_t1,
+        )
+        inc_para_pa["estado_investigacao"] = estado_t1_sel
+        pa_payload = build_power_automate_payload(
+            inc_para_pa, fluxo_res, DEFAULT_DB_PATH,
+            prefixo_id=prefixo_id, existing_ids=existing_ids, forcar_estado=True,
+        )
+
         if not perms["criar_triagem"]:
             st.info("👁️ Perfil **Visualização** não pode gravar novos registros.")
         else:
             enviar_revisao = False
             if perfil_usuario == "Apoio / Terceirizado":
-                enviar_revisao = st.checkbox("Enviar como '0.Aguardando Revisão' (quarentena)", value=False)
+                enviar_revisao = st.checkbox("Enviar como '0.Aguardando Revisão' (quarentena)", value=(estado_t1_sel == "0.Aguardando Revisão"))
             lbl_btn = "☁️ Salvar no SharePoint (SIGEAC_Incidentes)" if usar_sp_inc else "💾 Salvar no Banco Local (SQLite)"
             if st.button(lbl_btn, type="primary", use_container_width=True, key="btn_save_inc"):
                 if not permitir_acao_sem_duplo_clique(st.session_state, "save_inc", 4.0):
@@ -1033,7 +1072,7 @@ with tab1:
                         else:
                             st.error(f"Falha ao gravar no SharePoint: {msg_sp}")
                     else:
-                        new_id = upsert_incidente(inc_para_pa, DEFAULT_DB_PATH, prefixo_id=prefixo_id)
+                        new_id = upsert_incidente(inc_para_pa, DEFAULT_DB_PATH, prefixo_id=prefixo_id, forcar_estado=True)
                         st.session_state["last_saved_id"] = new_id
                         st.session_state["_sigeac_toast"] = f"Incidente salvo localmente com ID {new_id}!"
                         st.rerun()
@@ -1133,7 +1172,10 @@ with tab2:
         df_flt = df_incidentes_vivo.copy()
         filtro_txt = st.text_input("🔎 Busca rápida (ID, Processo SEI, SIEMA, Empresa, Município ou Produto):", placeholder="Ex.: SGC-SP-2026, 02001., Óleo Diesel, Petrobras...")
 
-        with st.expander("🧰 Filtros Avançados (Datas, Servidor, Empresa, Produto, Tipologia, Status)", expanded=False):
+        with st.expander("🧰 Filtros Avançados (SIEMA, Processo SEI, Datas, Servidor, Empresa, Produto, Tipologia, Status)", expanded=False):
+            fi1, fi2 = st.columns(2)
+            f_siema = fi1.text_input("Nº SIEMA:", value="", placeholder="Ex.: 202541561209", key="flt_siema")
+            f_proc_sei = fi2.text_input("Nº Processo SEI (Origem ou Tramitação):", value="", placeholder="Ex.: 02001.012568/2025-55 ou 012568", key="flt_proc_sei")
             fc1, fc2, fc3, fc4 = st.columns(4)
             with fc1:
                 f_dt_ini = st.text_input("Data Incidente (De — AAAA-MM-DD):", value="", key="flt_dt_ini")
@@ -1159,6 +1201,14 @@ with tab2:
             cols_busca = [c for c in ["id_incidente", "processo_origem_sei", "processo_tramitacao_sei", "nro_siema", "empresa", "municipio", "produto_harmonizado", "servidor_responsavel"] if c in df_flt.columns]
             mask = df_flt[cols_busca].fillna("").astype(str).apply(lambda col: col.str.lower().str.contains(q, regex=False)).any(axis=1)
             df_flt = df_flt[mask]
+        if f_siema.strip():
+            qs = f_siema.strip().lower()
+            df_flt = df_flt[df_flt["nro_siema"].fillna("").astype(str).str.lower().str.contains(qs, regex=False)]
+        if f_proc_sei.strip():
+            qp = f_proc_sei.strip().lower()
+            m_po = df_flt["processo_origem_sei"].fillna("").astype(str).str.lower().str.contains(qp, regex=False) if "processo_origem_sei" in df_flt.columns else False
+            m_pt = df_flt["processo_tramitacao_sei"].fillna("").astype(str).str.lower().str.contains(qp, regex=False) if "processo_tramitacao_sei" in df_flt.columns else False
+            df_flt = df_flt[m_po | m_pt]
         if f_dt_ini.strip():
             df_flt = df_flt[pd.to_datetime(df_flt["data_incidente"], errors="coerce") >= pd.to_datetime(f_dt_ini.strip(), errors="coerce")]
         if f_dt_fim.strip():
@@ -1353,6 +1403,8 @@ with tab2:
                                     if d["campo"] in campos_escolhidos:
                                         if d["campo"] in {"sei_doc_final", "data_doc_final", "tipo_doc_final"} and not perms["concluir_arquivar"]:
                                             continue
+                                        if d["campo"] == "estado_investigacao" and not perms["concluir_arquivar"]:
+                                            continue
                                         updates_diff[d["campo"]] = float(d["valor_autos"]) if d["campo"] == "quantidade" else d["valor_autos"]
                                         if d["campo"] == "municipio":
                                             j_new = _lookup_jurisdicao_unificado(d["valor_autos"], jurs_json)
@@ -1361,10 +1413,13 @@ with tab2:
                                 if updates_diff:
                                     if usar_sp_inc:
                                         rec_m2 = {**row, **updates_diff}
-                                        rec_m2["estado_investigacao"] = calcular_estado_investigacao(rec_m2)
+                                        forcar_re = "estado_investigacao" in updates_diff
+                                        if not forcar_re:
+                                            rec_m2["estado_investigacao"] = calcular_estado_investigacao(rec_m2)
                                         pay_m2 = build_power_automate_payload(
                                             rec_m2, {"fluxo_id": rec_m2.get("fluxo_id", ""), "prazo_dias": int(rec_m2.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
                                             acao="Upsert",
+                                            forcar_estado=forcar_re,
                                         )
                                         ok_m2, msg_m2 = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_m2)
                                         if ok_m2:
@@ -1392,6 +1447,16 @@ with tab2:
                     with e2:
                         st.markdown("**Etapa Conclusiva & Autuação (Editor Regional+)**")
                         dis_conc = not perms["concluir_arquivar"]
+                        est_atual_row = str(row.get("estado_investigacao") or "1.Investigação Não Iniciada").strip()
+                        opcs_est_ed = list(ESTADOS_INVESTIGACAO)
+                        if est_atual_row and est_atual_row not in opcs_est_ed:
+                            opcs_est_ed = [est_atual_row] + opcs_est_ed
+                        est_ed = st.selectbox(
+                            "Estado da Tramitação:",
+                            opcs_est_ed,
+                            index=opcs_est_ed.index(est_atual_row) if est_atual_row in opcs_est_ed else 0,
+                            disabled=dis_conc,
+                        )
                         sei_fin = st.text_input("Doc. Análise Final (nº SEI):", value=str(row.get("sei_doc_final") or ""), disabled=dis_conc)
                         dt_fin = st.text_input("Data Doc. Final (AAAA-MM-DD):", value=str(row.get("data_doc_final") or ""), disabled=dis_conc)
                         tipos_fin = ["", "Informação Técnica", "Laudo Técnico", "Laudo de Constatação", "Parecer", "Despacho", "Outros"]
@@ -1432,13 +1497,22 @@ with tab2:
                                 "valor_multa": (val_multa_ai if val_multa_ai > 0 else None),
                                 "processo_ai": proc_ai.strip(),
                             })
-                        if perms["concluir_arquivar"] and row.get("estado_investigacao") == "0.Aguardando Revisão":
+                        est_alterado_manual = perms["concluir_arquivar"] and (est_ed != est_atual_row)
+                        if est_alterado_manual:
+                            campos_upd["estado_investigacao"] = est_ed
+                        elif perms["concluir_arquivar"] and row.get("estado_investigacao") == "0.Aguardando Revisão":
                             campos_upd["estado_investigacao"] = ""
 
                         if usar_sp_inc:
                             rec_merged = {**row, **campos_upd}
-                            rec_merged["estado_investigacao"] = calcular_estado_investigacao(rec_merged)
-                            pay_upd = build_power_automate_payload(rec_merged, {"fluxo_id": rec_merged.get("fluxo_id", ""), "prazo_dias": int(rec_merged.get("prazo_relatorio_dias") or 30), "alertar_chefe": False}, acao="Upsert")
+                            if not est_alterado_manual:
+                                rec_merged["estado_investigacao"] = calcular_estado_investigacao(rec_merged)
+                            pay_upd = build_power_automate_payload(
+                                rec_merged,
+                                {"fluxo_id": rec_merged.get("fluxo_id", ""), "prazo_dias": int(rec_merged.get("prazo_relatorio_dias") or 30), "alertar_chefe": False},
+                                acao="Upsert",
+                                forcar_estado=est_alterado_manual,
+                            )
                             ok_u, msg_u = upsert_incidente_sp(creds["url_incidentes"], creds["webhook_key"], pay_upd)
                             if ok_u:
                                 st.session_state["df_incidentes_sp"] = aplicar_delta_local_df(df_incidentes_vivo, id_sel, rec_merged)
@@ -1447,7 +1521,11 @@ with tab2:
                             else:
                                 st.error(f"Falha ao atualizar no SharePoint: {msg_u}")
                         else:
-                            upd_rec = update_incidente_andamento(id_sel, campos_upd, DEFAULT_DB_PATH, permitir_encerramento=perms["concluir_arquivar"])
+                            upd_rec = update_incidente_andamento(
+                                id_sel, campos_upd, DEFAULT_DB_PATH,
+                                permitir_encerramento=perms["concluir_arquivar"],
+                                forcar_estado=est_alterado_manual,
+                            )
                             st.session_state["_sigeac_toast"] = f"{id_sel} atualizado → {upd_rec['estado_investigacao']}"
                             st.rerun()
 
@@ -1481,6 +1559,7 @@ with tab3:
         **inc,
         "uf_unidade": unit_cfg["uf"],
         "sigla_unidade": sigla_unid,
+        "oema_sigla": unit_cfg.get("oema_sigla", "OEMA/CETESB"),
         "divisao_superior": unit_cfg["divisao_superior"],
         "superintendencia": unit_cfg["superintendencia"],
         "endereco_unidade": unit_cfg["endereco_unidade"],
@@ -1543,7 +1622,16 @@ with tab3:
                 idx_d = next((i for i, x in enumerate(docs_sem_m15) if x.get("codigo") == def_dc), 0)
                 d_meta = st.selectbox("Modelo SEI:", docs_sem_m15, index=idx_d, format_func=lambda x: f"{x['badge']} {x['codigo']} ({x.get('id_sei','')}) — {x.get('titulo','')}")
                 raw_h = _cached_read_text(creds.get("url_arquivos", ""), creds.get("webhook_key", ""), usar_sp_arq, d_meta["escopo_resolvido"], d_meta["arquivo"], d_meta.get("uf_resolvida", ""))
-                html_out = render_html_from_text(raw_h, base_ctx)
+                if d_meta.get("codigo") == "M16a":
+                    mot_m16a = st.selectbox(
+                        "Motivo do Despacho Simplificado (M16a):",
+                        MOTIVOS_DESPACHO_M16A,
+                        format_func=lambda x: x[1],
+                        key="sel_motivo_m16a",
+                    )
+                    html_out = render_despacho_simplificado_m16a(mot_m16a[0], base_ctx, raw_template_padrao=raw_h)
+                else:
+                    html_out = render_html_from_text(raw_h, base_ctx)
                 st.download_button(
                     "⬇️ Baixar HTML pronto para o SEI",
                     data=html_out.encode("utf-8"),
@@ -1785,10 +1873,13 @@ with tab5:
             mc1, mc2 = st.columns(2)
             dt_mi = mc1.date_input("Início Período Avaliativo", value=date.fromisoformat(str(gov_cfg.get("periodo_meta_inicio", "2026-06-01"))))
             dt_mf = mc2.date_input("Fim Período Avaliativo", value=date.fromisoformat(str(gov_cfg.get("periodo_meta_fim", "2027-05-31"))))
-            lgpd_met = st.checkbox("Mascarar nomes (LGPD)", value=False, key="chk_lgpd_met")
+            mf1, mf2 = st.columns(2)
+            lgpd_met = mf1.checkbox("Mascarar nomes (LGPD)", value=False, key="chk_lgpd_met")
+            excl_oema_m2 = mf2.checkbox("Excluir competência OEMA (6.OEMA/Arquivamento Direto) da Meta 2", value=True, key="chk_excl_oema_m2")
             metas = compute_metas_gdaem(
                 df_inc, df_autuacoes_vivo, dt_mi.isoformat(), dt_mf.isoformat(),
                 float(gov_cfg.get("peso_dias_prio", 2.0)), float(gov_cfg.get("peso_dias_nao_prio", 0.5)),
+                excluir_oema_meta2=excl_oema_m2,
             )
             mt1, mt2, mt3 = st.columns(3)
             dm1, dm2, dai = metas["meta1"].copy(), metas["meta2"].copy(), metas["autos"].copy()

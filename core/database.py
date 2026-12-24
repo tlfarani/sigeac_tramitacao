@@ -609,6 +609,7 @@ def compute_metas_gdaem(
     dt_fim: str,
     peso_prio: float = 2.0,
     peso_nao_prio: float = 0.5,
+    excluir_oema_meta2: bool = True,
 ) -> Dict[str, pd.DataFrame]:
     """Calcula Metas GDAEM deduplicando por nº SEI único (lê Autos tanto de df_aut quanto das colunas flat de df_inc)."""
     ts_i, ts_f = pd.Timestamp(dt_ini), pd.Timestamp(dt_fim)
@@ -634,6 +635,8 @@ def compute_metas_gdaem(
     df_m2 = pd.DataFrame(columns=["Servidor", "Docs_Finais", "Prioritarios", "Nao_Prioritarios", "Dias_Equivalentes"])
     if df_inc is not None and not df_inc.empty and "data_doc_final" in df_inc.columns:
         d2 = df_inc.copy()
+        if excluir_oema_meta2 and "estado_investigacao" in d2.columns:
+            d2 = d2[d2["estado_investigacao"].fillna("").astype(str).str.strip() != "6.OEMA/Arquivamento Direto"]
         d2["_dt"] = pd.to_datetime(d2["data_doc_final"], errors="coerce")
         d2 = d2[d2["_dt"].between(ts_i, ts_f)]
         d2["_autor"] = d2["autor_doc_final"].fillna("").astype(str).str.strip()

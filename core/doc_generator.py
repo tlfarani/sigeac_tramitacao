@@ -74,3 +74,90 @@ def build_bacia_history_table_html(df_incidentes, cnpj: str = "", bacia: str = "
         "<th class='Tabela_Texto_Centralizado'>Volume Médio (m³)</th>"
         "</tr></thead><tbody>" + "".join(rows_html) + "</tbody></table>"
     )
+
+
+MOTIVOS_DESPACHO_M16A = [
+    ("padrao", "Padrão — Encerramento após documento conclusivo (M16a original)"),
+    ("oema", "1. Competência da OEMA (Estadual/Municipal — após ciência à CETESB/OEMA)"),
+    ("baixa_prioridade", "2. Baixa Prioridade / Rito Sumário (Nível 1 — sem dano ambiental relevante)"),
+    ("autoria_desconhecida", "3. Autoria Não Identificada (Mancha Órfã / FOOD / Fauna Oleada sem nexo causal)"),
+    ("sem_vazamento", "4. Ausência de Vazamento / Produto Contido (Dano inexistente)"),
+    ("duplicidade_nao_validado", "5. Comunicado SIEMA Não Validado ou Duplicidade de Processo"),
+    ("perda_objeto_lo", "6. Perda de Objeto / Acompanhamento Absorvido pelo Licenciamento (DILIC)"),
+    ("outro_orgao", "7. Atendimento Encerrado por Outro Órgão (Marinha / ANP / Defesa Civil)"),
+    ("incompetencia_territorial", "8. Incompetência Territorial — Redistribuição a outro NUPAEM/UF (não cadastrar local)"),
+]
+
+
+def render_despacho_simplificado_m16a(motivo_chave: str, context: Dict[str, Any], raw_template_padrao: str = "") -> str:
+    """Gera HTML SEI (CKEditor) de Despacho Simplificado (M16a) conforme o motivo selecionado."""
+    if motivo_chave == "padrao" and raw_template_padrao:
+        return render_html_from_text(raw_template_padrao, context)
+
+    sigla = str(context.get("sigla_unidade") or "NUPAEM").strip()
+    oema = str(context.get("oema_sigla") or "OEMA/CETESB").strip()
+    siema = str(context.get("nro_siema") or "[nº SIEMA]").strip()
+    proc_sei = str(context.get("processo_sei") or "[nº Processo SEI]").strip()
+    mun = str(context.get("municipio") or "[Município]").strip()
+    assinante = str(context.get("assinante_nome") or "[Nome do Assinante]").strip()
+    cargo = str(context.get("assinante_cargo") or "[Cargo do Assinante]").strip()
+
+    corpos = {
+        "oema": (
+            f"Trata-se de acidente ambiental de competência do órgão ambiental estadual/municipal ({oema}), "
+            f"registrado no SIEMA sob nº {siema}. Após comunicação formal ao órgão competente e inexistindo indícios "
+            f"de impacto ambiental de competência federal, não restam diligências adicionais a serem adotadas neste {sigla}. "
+            f"Restitui-se o presente processo à CENEAC para ciência e encerramento."
+        ),
+        "baixa_prioridade": (
+            f"Trata-se de ocorrência de baixa criticidade (Rito Sumário / Nível 1), registrada no SIEMA sob nº {siema}, "
+            f"envolvendo pequeno volume ou material não perigoso sem indícios de dano ambiental relevante e com ações "
+            f"iniciais de limpeza/contenção adotadas. Diante da proporcionalidade da atuação fiscalizatória, não restam "
+            f"diligências adicionais no âmbito deste {sigla}, sugerindo-se à CENEAC o encerramento da apuração."
+        ),
+        "autoria_desconhecida": (
+            f"Refere-se ao registro SIEMA nº {siema} (mancha órfã / feição oleosa de origem desconhecida / fauna oleada). "
+            f"Concluídas as verificações preliminares no âmbito deste {sigla}, não foram identificados elementos técnicos "
+            f"suficientes para vincular embarcação, instalação ou agente poluidor ao evento, tampouco nexo de causalidade "
+            f"que fundamente lavratura de auto de infração. Sugere-se à CENEAC o encerramento da ocorrência, sem prejuízo "
+            f"de reabertura caso surjam novos elementos."
+        ),
+        "sem_vazamento": (
+            f"Conforme informações constantes dos autos referentes ao registro SIEMA nº {siema}, confirmou-se que não houve "
+            f"vazamento do produto para o meio ambiente (carga mantida íntegra ou totalmente contida em superfície impermeável), "
+            f"inexistindo dano ambiental decorrente da ocorrência. Solicita-se à CENEAC a eventual retificação do registro "
+            f"no SIEMA (volume zerado) e o encerramento da apuração no âmbito deste {sigla}."
+        ),
+        "duplicidade_nao_validado": (
+            f"Verificou-se que o evento objeto do presente processo ({proc_sei}, SIEMA nº {siema}) corresponde a comunicado "
+            f"não validado pela CENEAC ou encontra-se em duplicidade com outro processo SEI principal já em acompanhamento. "
+            f"Dessa forma, não há diligências adicionais a serem adotadas neste {sigla}, restituindo-se os autos para "
+            f"encerramento e arquivamento."
+        ),
+        "perda_objeto_lo": (
+            f"Considerando as reduzidas dimensões do evento registrado no SIEMA sob nº {siema}, sua rápida dispersão e o lapso "
+            f"temporal decorrido, não se vislumbram medidas adicionais de contenção ou vistoria emergencial tecnicamente "
+            f"justificáveis neste {sigla}. Eventuais impactos residuais permanecem cobertos pelos programas de monitoramento "
+            f"ambiental no âmbito do licenciamento federal (DILIC). Sugere-se à CENEAC o encerramento da ocorrência."
+        ),
+        "outro_orgao": (
+            f"Considerando que o atendimento emergencial relativo ao registro SIEMA nº {siema} já foi concluído no âmbito "
+            f"dos órgãos competentes atuantes (Marinha do Brasil / ANP / Defesa Civil), sem residual de emergência ambiental "
+            f"ou indício de infração ambiental federal a apurar, não restam diligências adicionais neste {sigla}. "
+            f"Restitui-se o processo à CENEAC para ciência e encerramento."
+        ),
+        "incompetencia_territorial": (
+            f"Verifica-se que a ocorrência registrada no SIEMA sob nº {siema} (localizada em {mun} / área de jurisdição externa) "
+            f"não se enquadra na circunscrição territorial deste {sigla}. Dessa forma, restitui-se/encaminha-se o presente "
+            f"processo ao NUPAEM competente (com ciência à CENEAC) para conhecimento e adoção das providências cabíveis, "
+            f"sem registro na base local desta unidade."
+        ),
+    }
+    p_txt = corpos.get(motivo_chave, corpos["oema"])
+    return (
+        f'<p class="Paragrafo_Numerado_Nivel1">{p_txt}</p>\n'
+        f'<p class="Texto_Justificado_Recuo_Primeira_Linha">Atenciosamente,</p>\n'
+        f'<p class="Texto_Centralizado_Espacamento_Simples">(assinado eletronicamente)</p>\n'
+        f'<p class="Texto_Centralizado_Espacamento_Simples"><strong>{assinante}</strong></p>\n'
+        f'<p class="Texto_Centralizado_Espacamento_Simples">{cargo}</p>'
+    )
