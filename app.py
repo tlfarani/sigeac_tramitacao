@@ -1,4 +1,4 @@
-"""SIGEAC Tramitação v1.11 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
+"""SIGEAC Tramitação v1.12 — SharePoint Live CRUD + Patch Delta + KPIs de Tramitação + 3 Camadas."""
 
 import io
 import json
@@ -52,6 +52,7 @@ from core.database import (
     lookup_produto,
     mascarar_nome_servidor_lgpd,
     update_incidente_andamento,
+    upsert_empresa,
     upsert_incidente,
 )
 from core.doc_generator import (
@@ -101,7 +102,8 @@ def _cached_camada_config(url_arq: str, wh_key: str, usar_sp: bool, uf: str):
     jurs = store.load_unit_jurisdicoes(uf)
     vocab = store.load_unit_vocabulario(uf)
     prods_cat = store.load_unit_produtos_catalogo(uf)
-    return cfg_raw, fluxos, cat_nac, lics, jurs, vocab, prods_cat
+    emps_cat = store.load_unit_empresas_catalogo(uf)
+    return cfg_raw, fluxos, cat_nac, lics, jurs, vocab, prods_cat, emps_cat
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -137,22 +139,50 @@ def _limpar_todos_caches():
     st.session_state.pop("df_incidentes_sp_ok", None)
 
 
-def _lookup_licenca_fallback(cnpj: str, lics_nac: list):
+def _lookup_empresa_unificado(cnpj: str, empresa_nome: str, emps_cat: list, lics_nac: list):
+    """Busca empresa/licença por CNPJ (exato ou raiz 8 dígitos) ou nome normalizado em:
+    1) empresas_catalogo.json da UF -> 2) licencas_federais.json (Nacional) -> 3) SQLite local."""
     dig = "".join(c for c in str(cnpj or "") if c.isdigit())
-    if not dig or not lics_nac:
-        return None
-    for item in lics_nac:
-        i_dig = "".join(c for c in str(item.get("cnpj", "")) if c.isdigit())
-        if i_dig == dig or (len(dig) >= 8 and i_dig[:8] == dig[:8]):
-            return {
-                "cnpj": item.get("cnpj", cnpj),
-                "empresa": item.get("empresa", ""),
-                "licenciamento": "Federal",
-                "emails": "",
-                "nro_lo": item.get("nro_lo", ""),
-                "cond_comunicacao": item.get("cond_comunicacao", ""),
-                "cond_relatorio": item.get("cond_relatorio", ""),
-            }
+    nm_norm = _normalize_text(empresa_nome) if empresa_nome else ""
+
+    def _buscar_lista(lista: list, fonte: str):
+        if not lista:
+            return None
+        by_root, by_name = None, None
+        for item in lista:
+            if not isinstance(item, dict):
+                continue
+            i_dig = "".join(c for c in str(item.get("cnpj") or "") if c.isdigit())
+            i_nm = _normalize_text(item.get("empresa") or "")
+            if dig and i_dig and i_dig == dig:
+                return {**item, "_fonte_empresa": fonte}
+            if dig and len(dig) >= 8 and i_dig and i_dig[:8] == dig[:8] and by_root is None:
+                by_root = {**item, "_fonte_empresa": fonte}
+            if nm_norm and i_nm and i_nm == nm_norm and by_name is None:
+                by_name = {**item, "_fonte_empresa": fonte}
+        return by_root or by_name
+
+    hit = _buscar_lista(emps_cat, "unidade")
+    if hit:
+        return hit
+    hit_nac = _buscar_lista(lics_nac, "nacional")
+    if hit_nac:
+        return {
+            "cnpj": hit_nac.get("cnpj", cnpj),
+            "empresa": hit_nac.get("empresa", ""),
+            "licenciamento": hit_nac.get("licenciamento") or "Federal",
+            "emails": hit_nac.get("emails", ""),
+            "nro_lo": hit_nac.get("nro_lo", ""),
+            "processo_lo": hit_nac.get("processo_lo", ""),
+            "cond_comunicacao": hit_nac.get("cond_comunicacao", ""),
+            "cond_relatorio": hit_nac.get("cond_relatorio", ""),
+            "prazo_relatorio_dias": hit_nac.get("prazo_relatorio_dias", 30),
+            "_fonte_empresa": "nacional",
+        }
+    if cnpj:
+        hit_db = lookup_empresa(cnpj)
+        if hit_db:
+            return {**hit_db, "_fonte_empresa": "sqlite"}
     return None
 
 
@@ -273,7 +303,7 @@ else:
     perfil_usuario = perfil_real
     uf_ativa = uf_real
 
-cfg_raw, fluxos_cfg, cat_nac, lics_nac, jurs_json, vocab_json, prods_cat_json = _cached_camada_config(
+cfg_raw, fluxos_cfg, cat_nac, lics_nac, jurs_json, vocab_json, prods_cat_json, emps_cat_json = _cached_camada_config(
     creds.get("url_arquivos", ""), creds.get("webhook_key", ""), usar_sp_arq, uf_ativa
 )
 unit_cfg = build_unit_config(uf_ativa, cfg_raw)
@@ -376,6 +406,166 @@ if not LOCAL_MODE and st.sidebar.button("🚪 Encerrar Sessão", use_container_w
 df_incidentes_vivo = _carregar_df_incidentes()
 df_autuacoes_vivo = _carregar_df_autuacoes()
 
+
+# ------------------------------------------------------------------
+# 2.5 JANELAS MODAIS DE CADASTRO RÁPIDO (EMPRESA & PRODUTO — v1.12)
+# ------------------------------------------------------------------
+@st.dialog("🏢 Cadastrar Nova Empresa no Catálogo")
+def _modal_cadastrar_empresa(
+    cnpj_init: str = "",
+    empresa_init: str = "",
+    lic_init: str = "Federal",
+    tipologia_init: str = "",
+    emails_init: str = "",
+):
+    st.caption(f"Salva em **`unidades/{uf_ativa}/empresas_catalogo.json`** sem perder os dados da triagem.")
+    with st.form("form_modal_nova_empresa", border=False):
+        m_emp = st.text_input("Razão Social / Nome da Empresa:*", value=empresa_init)
+        mc1, mc2 = st.columns(2)
+        m_cnpj = mc1.text_input("CNPJ:*", value=cnpj_init, placeholder="00.000.000/0001-00")
+        lic_opts_m = ["Federal", "Estadual", "Municipal"]
+        m_lic = mc2.selectbox("Competência Licenciamento:", lic_opts_m, index=lic_opts_m.index(lic_init) if lic_init in lic_opts_m else 0)
+        mc3, mc4 = st.columns(2)
+        m_tip = mc3.text_input("Tipologia / Origem:", value=tipologia_init, placeholder="Ex.: Ferrovia, Plataforma, Rodovia")
+        m_prz = mc4.number_input("Prazo Relatório (dias):", value=30, min_value=1, max_value=180)
+        m_emails = st.text_input("E-mails de Contato (separados por ;):", value=emails_init)
+        mc5, mc6 = st.columns(2)
+        m_lo = mc5.text_input("Nº Licença de Operação (LO):", value="")
+        m_plo = mc6.text_input("Processo SEI da LO:", value="")
+        m_cond_com = st.text_input("Condicionante de Comunicação (opcional):", value="")
+        m_cond_rel = st.text_input("Condicionante de Relatório (opcional):", value="")
+        m_resp = st.text_input("Responsável / Contato (opcional):", value="")
+        if st.form_submit_button("💾 Salvar Empresa no Catálogo", type="primary", use_container_width=True):
+            if not m_emp.strip():
+                st.warning("Informe o nome da empresa.")
+            else:
+                dig_m = "".join(c for c in m_cnpj if c.isdigit())
+                ja_ex = any(
+                    (dig_m and "".join(c for c in str(x.get("cnpj") or "") if c.isdigit()) == dig_m)
+                    or (_normalize_text(x.get("empresa") or "") == _normalize_text(m_emp))
+                    for x in (emps_cat_json or [])
+                )
+                if ja_ex:
+                    st.warning("Esta empresa/CNPJ já está cadastrada no catálogo da unidade.")
+                else:
+                    nova_emp = {
+                        "cnpj": m_cnpj.strip(),
+                        "empresa": m_emp.strip(),
+                        "licenciamento": m_lic,
+                        "tipologia": m_tip.strip(),
+                        "emails": m_emails.strip(),
+                        "nro_lo": m_lo.strip(),
+                        "processo_lo": m_plo.strip(),
+                        "cond_comunicacao": m_cond_com.strip(),
+                        "cond_relatorio": m_cond_rel.strip(),
+                        "prazo_relatorio_dias": int(m_prz),
+                        "responsavel": m_resp.strip(),
+                        "status": "Vigente",
+                    }
+                    ok_em, msg_em = lib_store.save_unit_empresas_catalogo(
+                        uf_ativa, list(emps_cat_json or []) + [nova_emp], email_logado
+                    )
+                    if ok_em:
+                        try:
+                            upsert_empresa(nova_emp, DEFAULT_DB_PATH)
+                        except Exception:
+                            pass
+                        _cached_camada_config.clear()
+                        st.session_state["_sigeac_toast"] = f"Empresa '{m_emp.strip()}' cadastrada no catálogo!"
+                        st.rerun()
+                    else:
+                        st.error(msg_em)
+
+
+@st.dialog("🧪 Cadastrar Novo Produto no Catálogo")
+def _modal_cadastrar_produto(
+    nome_init: str = "",
+    ambito_init: str = "Offshore / Geral",
+    onu_init: str = "",
+    classe_onu_init: str = "",
+    ghs_init: str = "",
+):
+    st.caption(f"Salva em **`unidades/{uf_ativa}/produtos_catalogo.json`** e já seleciona o produto na triagem.")
+    with st.form("form_modal_novo_produto", border=False):
+        qp_nome = st.text_input("Nome Comercial:*", value=nome_init)
+        pc1, pc2 = st.columns(2)
+        amb_opcs = ["Offshore / Geral", "Terrestre", "Ambos"]
+        qp_amb = pc1.selectbox("Âmbito:", amb_opcs, index=amb_opcs.index(ambito_init) if ambito_init in amb_opcs else 0)
+        qp_ole = pc2.selectbox("Oleoso / Não Oleoso:", ["Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"])
+        pc3, pc4 = st.columns(2)
+        qp_status = pc3.selectbox("Status Lei 9.966:", ["Provisória", "Definitiva", "Pendente / N/A"])
+        qp_cls_def = pc4.selectbox("Classe 9.966 (se Definitiva):", ["", "A", "B", "C", "D", "OS"])
+        qp_noc = st.selectbox(
+            "Nocividade (Forma Pura / Provisória):",
+            [
+                "Nociva - Não Bioacumulativa", "Nociva - Bioacumulativa",
+                "Não Nociva - Não Bioacumulativa", "Não Nociva - Bioacumulativa",
+                "A", "B", "C", "D", "OS", "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
+            ],
+        )
+        pc5, pc6, pc7 = st.columns(3)
+        qp_onu = pc5.text_input("Nº ONU (Terrestre):", value=onu_init)
+        qp_cls_onu = pc6.text_input("Classe ONU:", value=classe_onu_init)
+        qp_ghs = pc7.text_input("Frases GHS:", value=ghs_init)
+        qp_fispq = st.text_input("FISPQ / FDS (nº SEI, opcional):", value="")
+        qp_obs = st.text_input("Observação / Parecer (opcional):", value="")
+
+        if st.form_submit_button("💾 Salvar Produto no Catálogo", type="primary", use_container_width=True):
+            if not qp_nome.strip():
+                st.warning("Informe o Nome Comercial.")
+            elif any(str(x.get("nome_comercial") or "").strip().lower() == qp_nome.strip().lower() for x in (prods_cat_json or [])):
+                st.warning("Já existe um produto com esse nome no catálogo.")
+            else:
+                cls_efetiva = qp_cls_def if (qp_status == "Definitiva" and qp_cls_def) else qp_noc
+                novo_p = {
+                    "nome_comercial": qp_nome.strip(),
+                    "ambito": qp_amb,
+                    "oleoso": qp_ole,
+                    "classe_9966": qp_cls_def if qp_status == "Definitiva" else "",
+                    "status_9966": qp_status,
+                    "nocividade_pura": cls_efetiva,
+                    "nocividade_diluida": "",
+                    "fispq_sei": qp_fispq.strip(),
+                    "data_revisao": "",
+                    "laudo_sei": "",
+                    "data_laudo": "",
+                    "nro_onu": qp_onu.strip(),
+                    "classe_onu": qp_cls_onu.strip(),
+                    "frases_ghs": qp_ghs.strip(),
+                    "observacao": qp_obs.strip(),
+                }
+                ok_qp, msg_qp = lib_store.save_unit_produtos_catalogo(
+                    uf_ativa, list(prods_cat_json or []) + [novo_p], email_logado
+                )
+                if ok_qp:
+                    # Atualiza a linha correspondente na tabela de produtos da triagem
+                    if "_t1_prods_df" in st.session_state and isinstance(st.session_state["_t1_prods_df"], pd.DataFrame):
+                        df_cur_p = st.session_state["_t1_prods_df"].copy()
+                        atualizou = False
+                        for i_r in df_cur_p.index:
+                            val_r = str(df_cur_p.at[i_r, "produto"] or "").strip()
+                            if (nome_init and val_r.lower() == nome_init.strip().lower()) or (not val_r):
+                                df_cur_p.at[i_r, "produto"] = qp_nome.strip()
+                                df_cur_p.at[i_r, "nro_onu"] = qp_onu.strip()
+                                df_cur_p.at[i_r, "classe_onu"] = qp_cls_onu.strip()
+                                df_cur_p.at[i_r, "frases_ghs"] = qp_ghs.strip()
+                                df_cur_p.at[i_r, "classe_9966"] = cls_efetiva or "Sem Informação"
+                                atualizou = True
+                                break
+                        if not atualizou:
+                            df_cur_p = pd.concat([df_cur_p, pd.DataFrame([{
+                                "produto": qp_nome.strip(), "quantidade": 0.0, "unidade": "m3",
+                                "nro_onu": qp_onu.strip(), "classe_onu": qp_cls_onu.strip(),
+                                "frases_ghs": qp_ghs.strip(), "classe_9966": cls_efetiva or "Sem Informação",
+                            }])], ignore_index=True)
+                        st.session_state["_t1_prods_df"] = df_cur_p
+                    _cached_camada_config.clear()
+                    st.session_state["_sigeac_toast"] = f"Produto '{qp_nome.strip()}' cadastrado no catálogo!"
+                    st.rerun()
+                else:
+                    st.error(msg_qp)
+
+
 # ------------------------------------------------------------------
 # 3. ABAS PRINCIPAIS
 # ------------------------------------------------------------------
@@ -419,10 +609,10 @@ with tab1:
         orig_def = parsed.get("origem", "Ferrovia")
         origem = st.selectbox("Origem do Acidente", todas_origens, index=todas_origens.index(orig_def) if orig_def in todas_origens else 0)
         cnpj = st.text_input("CNPJ da Concessionária / Licenciada", value=parsed.get("cnpj", ""))
-        emp_db = lookup_empresa(cnpj) if cnpj else None
-        if not emp_db and cnpj:
-            emp_db = _lookup_licenca_fallback(cnpj, lics_nac)
+        emp_db = _lookup_empresa_unificado(cnpj, parsed.get("empresa", ""), emps_cat_json, lics_nac)
         empresa = st.text_input("Empresa", value=(emp_db["empresa"] if (emp_db and emp_db.get("empresa")) else parsed.get("empresa", "")))
+        if not emp_db and empresa.strip():
+            emp_db = _lookup_empresa_unificado(cnpj, empresa, emps_cat_json, lics_nac)
         lic_opts = ["Federal", "Estadual", "Municipal"]
         lic_def = (emp_db.get("licenciamento") if emp_db and emp_db.get("licenciamento") in lic_opts else parsed.get("licenciamento", "Federal"))
         licenciamento = st.selectbox("Competência Licenciamento", lic_opts, index=lic_opts.index(lic_def) if lic_def in lic_opts else 0)
@@ -452,6 +642,19 @@ with tab1:
 
     if emp_db and emp_db.get("nro_lo"):
         st.info(f"**Licença no catálogo:** `{emp_db['nro_lo']}` | **Relatório:** {emp_db.get('cond_relatorio', '-')}")
+    elif emp_db:
+        st.caption(f"✅ Empresa localizada no catálogo ({emp_db.get('_fonte_empresa', 'base')}): **{emp_db.get('empresa', empresa)}**")
+    elif (cnpj.strip() or empresa.strip()) and perms["criar_triagem"]:
+        ce_msg, ce_btn = st.columns([3, 1.4])
+        ce_msg.warning(f"⚠️ Empresa **`{empresa.strip() or cnpj.strip()}`** ainda não está cadastrada no banco de dados.")
+        if ce_btn.button("🏢 Cadastrar Empresa", type="secondary", use_container_width=True, key="btn_open_modal_emp"):
+            _modal_cadastrar_empresa(
+                cnpj_init=cnpj.strip(),
+                empresa_init=empresa.strip(),
+                lic_init=licenciamento,
+                tipologia_init=origem,
+                emails_init="; ".join(parsed.get("emails_encontrados", [])),
+            )
     bacias_uf = [b.lower() for b in (unit_cfg.get("bacias_jurisdicao") or [])]
     if origem in ORIGENS_MARINHAS and bacia and bacias_uf and (bacia.lower() not in bacias_uf):
         uf_def_msg = f" (costa defrontante: {geo_mar.get('mun_costa')})" if geo_mar.get("ok") and geo_mar.get("mun_costa") else ""
@@ -500,69 +703,35 @@ with tab1:
     }
     nomes_prods_cat = sorted([str(p.get("nome_comercial") or "").strip() for p in (prods_cat_json or []) if str(p.get("nome_comercial") or "").strip()])
 
-    # Cabeçalho da seção de múltiplos produtos + Cadastro Rápido na própria Triagem
-    cp_lbl, cp_pop = st.columns([3, 1.5])
-    cp_lbl.markdown("#### Produtos Envolvidos *(suporta 1 ou mais produtos no mesmo acidente)*")
-    with cp_pop.popover("➕ Cadastrar Novo Produto", use_container_width=True):
-        st.caption(f"Salva direto em `unidades/{uf_ativa}/produtos_catalogo.json` sem perder sua triagem.")
-        qp_nome = st.text_input("Nome Comercial:", key="qp_nome")
-        qp_amb = st.selectbox("Âmbito:", ["Offshore / Geral", "Terrestre", "Ambos"], key="qp_amb")
-        qp_ole = st.selectbox("Oleoso / Não Oleoso:", ["Oleoso", "Não Oleoso", "Não se Aplica", "Sem Informação"], key="qp_ole")
-        qp_status = st.selectbox("Status Lei 9.966:", ["Provisória", "Definitiva", "Pendente / N/A"], key="qp_status")
-        qp_cls_def = st.selectbox("Classe 9.966 (Definitiva):", ["", "A", "B", "C", "D", "OS"], key="qp_cls_def")
-        qp_noc = st.selectbox(
-            "Nocividade (Forma Pura / Provisória):",
-            [
-                "Nociva - Não Bioacumulativa", "Nociva - Bioacumulativa",
-                "Não Nociva - Não Bioacumulativa", "Não Nociva - Bioacumulativa",
-                "A", "B", "C", "D", "OS", "Não Perigoso", "Inconclusivo", "Sem Informação", "Não se Aplica",
-            ],
-            key="qp_noc",
+    # Cabeçalho da seção de múltiplos produtos + Janela Modal de Cadastro Rápido
+    cp_lbl, cp_btn_emp, cp_btn_prd = st.columns([2.6, 1.1, 1.3])
+    cp_lbl.markdown("#### Produtos Envolvidos *(escolha no catálogo ou cadastre novo)*")
+    if perms["criar_triagem"] and cp_btn_emp.button("🏢 Nova Empresa", use_container_width=True, key="btn_hdr_nova_emp"):
+        _modal_cadastrar_empresa(
+            cnpj_init=cnpj.strip(),
+            empresa_init=empresa.strip(),
+            lic_init=licenciamento,
+            tipologia_init=origem,
+            emails_init="; ".join(parsed.get("emails_encontrados", [])),
         )
-        qp_onu = st.text_input("Nº ONU (Terrestre, opcional):", key="qp_onu")
-        qp_fispq = st.text_input("FISPQ / FDS (nº SEI, opcional):", key="qp_fispq")
-        qp_obs = st.text_input("Observação / Parecer:", key="qp_obs")
-        if st.button("💾 Salvar Produto no Catálogo", type="primary", use_container_width=True, key="btn_qp_save"):
-            if not qp_nome.strip():
-                st.warning("Informe o Nome Comercial.")
-            elif any(str(x.get("nome_comercial") or "").strip().lower() == qp_nome.strip().lower() for x in (prods_cat_json or [])):
-                st.warning("Já existe um produto com esse nome no catálogo.")
-            else:
-                novo_p = {
-                    "nome_comercial": qp_nome.strip(),
-                    "ambito": qp_amb,
-                    "oleoso": qp_ole,
-                    "classe_9966": qp_cls_def if qp_status == "Definitiva" else "",
-                    "status_9966": qp_status,
-                    "nocividade_pura": (qp_cls_def if (qp_status == "Definitiva" and qp_cls_def) else qp_noc),
-                    "nocividade_diluida": "",
-                    "fispq_sei": qp_fispq.strip(),
-                    "data_revisao": "",
-                    "laudo_sei": "",
-                    "data_laudo": "",
-                    "nro_onu": qp_onu.strip(),
-                    "classe_onu": "",
-                    "frases_ghs": "",
-                    "observacao": qp_obs.strip(),
-                }
-                lista_nova = list(prods_cat_json or []) + [novo_p]
-                ok_qp, msg_qp = lib_store.save_unit_produtos_catalogo(uf_ativa, lista_nova, email_logado)
-                if ok_qp:
-                    _cached_camada_config.clear()
-                    st.session_state["_sigeac_toast"] = f"Produto '{qp_nome.strip()}' cadastrado!"
-                    st.rerun()
-                else:
-                    st.error(msg_qp)
+    if perms["criar_triagem"] and cp_btn_prd.button("🧪 Novo Produto", use_container_width=True, key="btn_hdr_novo_prd"):
+        _modal_cadastrar_produto(
+            nome_init="",
+            ambito_init=("Offshore / Geral" if origem in ORIGENS_MARINHAS else "Terrestre"),
+            onu_init=str(parsed.get("nro_onu") or ""),
+        )
 
     # Inicializa tabela dinâmica de produtos (suporta 1..N produtos)
     parsed_key_p = f"{uploaded.name if uploaded else ''}|{parsed.get('produto_raw','')}|{parsed.get('nro_onu','')}|{parsed.get('quantidade','')}"
     if st.session_state.get("_t1_prod_seed") != parsed_key_p:
         p_raw_init = str(parsed.get("produto_raw") or "").strip()
         p_hit_init = prods_cat_map.get(p_raw_init.lower(), {})
+        # Se encontrou no catálogo com grafia diferente de maiúsculas/minúsculas, usa o nome oficial do catálogo
+        p_nome_oficial = str(p_hit_init.get("nome_comercial") or p_raw_init).strip()
         onu_init = str(parsed.get("nro_onu") or p_hit_init.get("nro_onu") or "").strip()
         o_hit = onu_table.get(onu_init, {})
         st.session_state["_t1_prods_df"] = pd.DataFrame([{
-            "produto": p_raw_init,
+            "produto": p_nome_oficial,
             "quantidade": float(parsed.get("quantidade") or 0.0),
             "unidade": parsed.get("unidade", "m3") if parsed.get("unidade") in ["m3", "t", "unidade"] else "m3",
             "nro_onu": onu_init,
@@ -572,7 +741,15 @@ with tab1:
         }])
         st.session_state["_t1_prod_seed"] = parsed_key_p
 
-    st.caption("Use **➕** na última linha para adicionar outro produto liberado no mesmo acidente. O motor de risco seleciona automaticamente o **pior caso**.")
+    # Monta opções do seletor de produtos (catálogo da UF + eventual produto extraído do ZIP ainda não cadastrado)
+    extras_na_tabela = [
+        str(x).strip()
+        for x in st.session_state["_t1_prods_df"]["produto"].fillna("").tolist()
+        if str(x).strip()
+    ]
+    opcs_prods_select = sorted(set(nomes_prods_cat + extras_na_tabela))
+
+    st.caption("Selecione um produto já cadastrado no catálogo (ou clique em **➕** na última linha para incluir vários produtos no mesmo acidente). O motor de risco adota o **pior caso**.")
     df_prods_ed = st.data_editor(
         st.session_state["_t1_prods_df"],
         num_rows="dynamic",
@@ -580,7 +757,11 @@ with tab1:
         hide_index=True,
         key="editor_prods_t1",
         column_config={
-            "produto": st.column_config.TextColumn("Produto / Substância", width="large"),
+            "produto": st.column_config.SelectboxColumn(
+                "Produto / Substância (Catálogo)",
+                options=opcs_prods_select,
+                width="large",
+            ),
             "quantidade": st.column_config.NumberColumn("Qtd.", min_value=0.0, format="%.4f", width="small"),
             "unidade": st.column_config.SelectboxColumn("Unid.", options=["m3", "t", "unidade"], default="m3", width="small"),
             "nro_onu": st.column_config.TextColumn("Nº ONU", width="small"),
@@ -599,6 +780,27 @@ with tab1:
             ),
         },
     )
+
+    # Detecta produtos extraídos/digitados que ainda não existem no catálogo da UF e oferece abertura imediata da janela de cadastro
+    prods_nao_cadastrados = []
+    for _, rp_chk in df_prods_ed.iterrows():
+        nm_chk = str(rp_chk.get("produto") or "").strip()
+        if nm_chk and nm_chk.lower() not in prods_cat_map:
+            prods_nao_cadastrados.append(rp_chk.to_dict())
+    if prods_nao_cadastrados and perms["criar_triagem"]:
+        p0_nc = prods_nao_cadastrados[0]
+        nm0_nc = str(p0_nc.get("produto") or "").strip()
+        cp_al, cp_bt = st.columns([3, 1.4])
+        nomes_nc_str = ", ".join(f"**{str(x.get('produto')).strip()}**" for x in prods_nao_cadastrados[:3])
+        cp_al.warning(f"⚠️ Produto ainda não cadastrado no catálogo: {nomes_nc_str}.")
+        if cp_bt.button(f"🧪 Cadastrar '{nm0_nc[:22]}'", type="secondary", use_container_width=True, key="btn_open_modal_prd_nc"):
+            _modal_cadastrar_produto(
+                nome_init=nm0_nc,
+                ambito_init=("Offshore / Geral" if origem in ORIGENS_MARINHAS else "Terrestre"),
+                onu_init=str(p0_nc.get("nro_onu") or ""),
+                classe_onu_init=str(p0_nc.get("classe_onu") or ""),
+                ghs_init=str(p0_nc.get("frases_ghs") or ""),
+            )
 
     # Enriquece automaticamente linhas cujo produto ou ONU existam nos catálogos
     lista_prods_triagem = []
@@ -1654,9 +1856,10 @@ with tab6:
         st.session_state["_sigeac_toast"] = f"{n} registros fictícios adicionados!"
         st.rerun()
 
-    t_b1, t_b_pc, t_b2, t_b3, t_b4, t_b5, t_b_adm = st.tabs([
+    t_b1, t_b_pc, t_b_ec, t_b2, t_b3, t_b4, t_b5, t_b_adm = st.tabs([
         "Índice da Biblioteca Nacional",
         f"Produtos {uf_ativa} (Cadastrar/Editar)",
+        f"Empresas {uf_ativa} (Cadastrar/Editar)",
         "Licenças Federais (Editar)",
         f"Vocabulário {uf_ativa} (Editar)",
         f"Jurisdições ({uf_ativa})",
@@ -1777,6 +1980,58 @@ with tab6:
                             st.rerun()
                         else:
                             st.error(msg_pn)
+
+
+    with t_b_ec:
+        st.caption(f"Catálogo local de empresas em **`unidades/{uf_ativa}/empresas_catalogo.json`** ({len(emps_cat_json or [])} registro(s)) — complementa as Licenças Federais.")
+        ec_f1, ec_f2 = st.columns([3, 1.2])
+        ec_busca = ec_f1.text_input("🔎 Buscar empresa ou CNPJ:", placeholder="Ex.: Rumo, Petrobras, 02.502...", key="ec_busca")
+        if perms["criar_triagem"] and ec_f2.button("🏢 + Cadastrar Empresa", use_container_width=True, key="btn_t6_nova_emp"):
+            _modal_cadastrar_empresa()
+
+        df_ec = pd.DataFrame(emps_cat_json) if emps_cat_json else pd.DataFrame(columns=[
+            "cnpj", "empresa", "licenciamento", "tipologia", "emails", "nro_lo", "processo_lo", "prazo_relatorio_dias", "status"
+        ])
+        if not df_ec.empty:
+            df_ec["_orig_idx"] = df_ec.index
+            if ec_busca.strip():
+                q_ec = ec_busca.strip().lower()
+                df_ec = df_ec[
+                    df_ec["empresa"].fillna("").astype(str).str.lower().str.contains(q_ec, regex=False)
+                    | df_ec["cnpj"].fillna("").astype(str).str.lower().str.contains(q_ec, regex=False)
+                ]
+        cols_ec_show = [c for c in ["cnpj", "empresa", "licenciamento", "tipologia", "emails", "nro_lo", "prazo_relatorio_dias", "status"] if c in df_ec.columns]
+        ev_ec = st.dataframe(df_ec[cols_ec_show].reset_index(drop=True), use_container_width=True, hide_index=True, height=260, on_select="rerun", selection_mode="single-row", key="tbl_ec_edit")
+        if ev_ec and getattr(ev_ec, "selection", None) and ev_ec.selection.rows and not df_ec.empty:
+            e_pos = ev_ec.selection.rows[0]
+            e_orig_i = int(df_ec.iloc[e_pos]["_orig_idx"])
+            e_cur = dict(emps_cat_json[e_orig_i])
+            with st.form(f"form_ec_ed_{e_orig_i}", border=True):
+                st.markdown(f"**Editando Empresa:** `{e_cur.get('cnpj','')}` — {e_cur.get('empresa','')}")
+                ec1, ec2 = st.columns(2)
+                ee_emp = ec1.text_input("Empresa:", value=str(e_cur.get("empresa") or ""))
+                ee_cnpj = ec2.text_input("CNPJ:", value=str(e_cur.get("cnpj") or ""))
+                lic_o_e = ["Federal", "Estadual", "Municipal"]
+                ee_lic = ec1.selectbox("Licenciamento:", lic_o_e, index=lic_o_e.index(e_cur.get("licenciamento", "Federal")) if e_cur.get("licenciamento") in lic_o_e else 0)
+                ee_tip = ec2.text_input("Tipologia:", value=str(e_cur.get("tipologia") or ""))
+                ee_em = st.text_input("E-mails:", value=str(e_cur.get("emails") or ""))
+                ee_lo = ec1.text_input("Nº LO:", value=str(e_cur.get("nro_lo") or ""))
+                ee_plo = ec2.text_input("Processo LO:", value=str(e_cur.get("processo_lo") or ""))
+                ee_prz = st.number_input("Prazo Relatório (dias):", value=int(pd.to_numeric(e_cur.get("prazo_relatorio_dias"), errors="coerce") or 30), min_value=1)
+                if st.form_submit_button("💾 Salvar Alteração de Empresa", type="primary", disabled=not perms["concluir_arquivar"]):
+                    lst_e_upd = [dict(x) for x in emps_cat_json]
+                    lst_e_upd[e_orig_i].update({
+                        "empresa": ee_emp.strip(), "cnpj": ee_cnpj.strip(), "licenciamento": ee_lic,
+                        "tipologia": ee_tip.strip(), "emails": ee_em.strip(), "nro_lo": ee_lo.strip(),
+                        "processo_lo": ee_plo.strip(), "prazo_relatorio_dias": int(ee_prz),
+                    })
+                    ok_eu, msg_eu = lib_store.save_unit_empresas_catalogo(uf_ativa, lst_e_upd, email_logado)
+                    if ok_eu:
+                        _cached_camada_config.clear()
+                        st.session_state["_sigeac_toast"] = f"Empresa '{ee_emp.strip()}' atualizada!"
+                        st.rerun()
+                    else:
+                        st.error(msg_eu)
 
     with t_b2:
         st.caption("Clique em qualquer linha da tabela para editar a licença/condicionante correspondente.")

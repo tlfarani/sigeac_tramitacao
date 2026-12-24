@@ -188,6 +188,17 @@ class SigeacLibraryStore:
         payload = json.dumps(lista_produtos, ensure_ascii=False, indent=2)
         return self.write_text("unidades", "produtos_catalogo.json", payload, usuario_email=usuario_email, uf=uf)
 
+
+    def load_unit_empresas_catalogo(self, uf: str) -> List[Dict[str, Any]]:
+        """Carrega /SIGEAC/unidades/<UF>/empresas_catalogo.json (empresas cadastradas pela unidade)."""
+        data, ok = self.read_json("unidades", "empresas_catalogo.json", uf=uf)
+        return data if (ok and isinstance(data, list)) else []
+
+    def save_unit_empresas_catalogo(self, uf: str, lista_empresas: List[Dict[str, Any]], usuario_email: str = "") -> Tuple[bool, str]:
+        """Grava /SIGEAC/unidades/<UF>/empresas_catalogo.json via URL_FLOW_ARQUIVOS ou disco local."""
+        payload = json.dumps(lista_empresas, ensure_ascii=False, indent=2)
+        return self.write_text("unidades", "empresas_catalogo.json", payload, usuario_email=usuario_email, uf=uf)
+
     def load_unit_vocabulario(self, uf: str) -> Dict[str, List[str]]:
         """Carrega /SIGEAC/unidades/<UF>/vocabulario.json (substitui Tabela de Situações)."""
         data, ok = self.read_json("unidades", "vocabulario.json", uf=uf)

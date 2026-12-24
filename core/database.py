@@ -419,6 +419,43 @@ def lookup_empresa(cnpj: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[s
         return exact or branch
 
 
+
+
+def upsert_empresa(emp: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> None:
+    """Insere ou atualiza empresa/licença na tabela local empreendimentos_licencas (SQLite)."""
+    init_db(db_path)
+    cnpj = str(emp.get("cnpj") or "").strip()
+    nome = str(emp.get("empresa") or "").strip()
+    key = cnpj or f"SEM_CNPJ_{_normalize_text(nome)[:30]}"
+    if not key:
+        return
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO empreendimentos_licencas
+            (cnpj, empresa, licenciamento, canal_envio, responsavel, cargo, emails, telefone, endereco,
+             tipologia, nro_lo, processo_lo, cond_comunicacao, cond_relatorio, prazo_relatorio_dias, status_lo)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                key,
+                nome,
+                str(emp.get("licenciamento") or "Federal"),
+                str(emp.get("canal_envio") or "Email SEI"),
+                str(emp.get("responsavel") or ""),
+                str(emp.get("cargo") or ""),
+                str(emp.get("emails") or ""),
+                str(emp.get("telefone") or ""),
+                str(emp.get("endereco") or ""),
+                str(emp.get("tipologia") or ""),
+                str(emp.get("nro_lo") or ""),
+                str(emp.get("processo_lo") or ""),
+                str(emp.get("cond_comunicacao") or ""),
+                str(emp.get("cond_relatorio") or ""),
+                int(emp.get("prazo_relatorio_dias") or 30),
+                str(emp.get("status") or "Vigente"),
+            ),
+        )
+
+
 def lookup_jurisdicao(municipio: str, db_path: str = DEFAULT_DB_PATH) -> str:
     if not municipio or not os.path.exists(db_path):
         return ""
